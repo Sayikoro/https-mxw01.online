@@ -38,8 +38,10 @@ function ok(cond, msg) {
 /** Мок navigator.usb: transferOut пишет в window.__usbLog (как в v141–v145) */
 function usbMockInit() {
   window.localStorage.setItem("mxw01-lang", "ru");
-  // - v1.0.48: POS скрыт за экспериментальным флагом — тесты USB включают его -
+  // - v1.0.48: POS скрыт за экспериментальным флагом — тесты USB включают его;
+  //   v1.0.67+ нужен и включённый модуль «POS-USB» (Настройки → Модули) -
   window.localStorage.setItem("mxw01-pos-beta", "1");
+  window.localStorage.setItem("mxw01-modules", JSON.stringify({ "pos-usb": true }));
   const log = [];
   window.__usbLog = log;
   const device = {
@@ -206,25 +208,39 @@ function readStream(page) {
     ok(raw[j0 + 6] === 48 && raw[j0 + 7] === 0,
       `ESC/POS 384: xL=48 (384 точки — как раньше, WYSIWYG с превью), получено ${raw[j0 + 6]}`);
 
-    // --- Кейс 1+2: настройки и диагностика ---
+    // --- Кейс 1+2: настройки и диагностика (v1.0.68: DPI задаётся в админке) ---
     await page.locator('header button[title="Настройки"], header button[title="Settings"]').first().click();
     await page.waitForSelector('[role="dialog"][data-state="open"]', { timeout: 5000 });
     const dlg = page.locator('[role="dialog"][data-state="open"]');
     await page.waitForTimeout(500);
-    const headLine = (await dlg.locator('[data-testid="usb-head-dots"]').textContent()) || "";
-    ok(/Головка:\s*432\s*точки\s*·\s*54\s*мм/.test(headLine),
-      `Настройки 203 dpi: «Головка: 432 точки · 54 мм» (получено: «${headLine.trim()}»)`);
+    ok((await dlg.locator('[data-testid="usb-head-dots"]').count()) === 0,
+      "строки «Головка» с бейджами DPI в Настройках больше нет (критический параметр — в админке)");
     const diagHead = (await dlg.locator('[data-testid="diag-usb-head"]').textContent()) || "";
     ok(/432\s*точки\s*·\s*54\s*мм/.test(diagHead),
       `Диагностика: «Ширина печати 432 точки · 54 мм» (получено: «${diagHead.trim()}»)`);
-    // DPI 300 → головка 638 точек (54 × 300/25.4 = 637.8)
-    await dlg.locator('[data-testid="usb-dpi-300"]').click();
-    await page.waitForTimeout(400);
-    const diagHead300 = (await dlg.locator('[data-testid="diag-usb-head"]').textContent()) || "";
-    ok(/638\s*точек\s*·\s*54\s*мм/.test(diagHead300),
-      `Диагностика 300 dpi: «638 точек · 54 мм» (получено: «${diagHead300.trim()}»)`);
-    await dlg.locator('[data-testid="usb-dpi-203"]').click();
+    const critV146 = page.locator('[data-testid="crit-params"]');
+    await critV146.waitFor({ state: "visible", timeout: 5000 });
+    ok(/POS:\s*203\s*dpi/.test((await critV146.innerText()).replace(/\s+/g, " ")),
+      "крит-блок показывает POS 203 dpi (значение из админки)");
+    await page.keyboard.press("Escape");
     await page.waitForTimeout(300);
+    // DPI 300 → головка 638 точек (54 × 300/25.4 = 637.8): сеем кеш админки и перезагружаем
+    await page.evaluate(() => {
+      window.localStorage.setItem(
+        "mxw01-admin-params",
+        JSON.stringify({ t: Date.now(), p: { usbDpi: 300 } })
+      );
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForTimeout(900);
+    // после перезагрузки снова могут всплыть баннеры — закрываем
+    try { await page.getByRole("button", { name: /Понятно|Got it/ }).click({ timeout: 3000 }); } catch {}
+    await page.locator('header button[title="Настройки"], header button[title="Settings"]').first().click();
+    await page.waitForSelector('[role="dialog"][data-state="open"]', { timeout: 5000 });
+    await page.waitForTimeout(500);
+    const diagHead300 = (await page.locator('[data-testid="diag-usb-head"]').textContent()) || "";
+    ok(/638\s*точек\s*·\s*54\s*мм/.test(diagHead300),
+      `Диагностика 300 dpi из админки: «638 точек · 54 мм» (получено: «${diagHead300.trim()}»)`);
     await page.screenshot({ path: path.join(WORK, "v146-pos-density.png"), fullPage: false });
   } catch (e) {
     failures += 1;

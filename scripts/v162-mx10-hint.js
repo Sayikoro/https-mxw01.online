@@ -1,25 +1,20 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 /**
- * Playwright v1.0.63 — подсказка «это не MXW01, а котиковый принтер».
- * Запуск: NODE_PATH=$(npm root -g) timeout 180 node scripts/v162-mx10-hint.js
+ * Playwright v1.0.66 — объединённая Bluetooth-кнопка: автодетект и фолбэк.
+ * Запуск: NODE_PATH=$(npm root -g) timeout 240 node scripts/v162-mx10-hint.js
  * (BASE_URL по умолчанию http://localhost:3000 — поднимите php -S -t .next-static)
  *
- * Реальный сценарий пользователя: MX10-подобный клон попадает в MXW01-диалог
- * (рекламирует ae30), подключение «успешно» (драйвер глотает ошибку статуса),
- * но при ПЕЧАТИ requestStatus (0xa1) молчит 5 с → «Timeout waiting for
- * notification 0xa1» в тосте. В v1.0.63:
- *   1. printCanvas распознаёт фирменный таймаут и вместо сырой ошибки
- *      показывает подсказку pc.maybeCatHint;
- *   2. в шапке баннер «Похоже, это котиковый принтер» с кнопкой
- *      «Переключиться на MX10 (cat)» и крестиком;
- *   3. по кнопке — MXW01-соединение разрывается, транспорт переключается на
- *      cat и сразу открывается подключение (в тесте — фейковый GATT);
- *   4. при ОБЫЧНОЙ ошибке (отказ выбора устройства) баннера НЕТ;
+ * Реальный сценарий (бывший v1.0.62): «котиковый» клон попадает в выбор
+ * объединённой Bluetooth-кнопки. В v1.0.66 баннер «переключитесь на MX10
+ * (cat)» упразднён — кнопка разбирается сама:
+ *   1. стаб-«клон» (ae30, ae01/ae02/ae03) молчит на зонд статуса MXW01
+ *      (0xa1) — живой MXW01 отвечает всегда, значит это не MXW01;
+ *   2. зонд cat (get_device_state) тоже тихо в этом стабе — тишина на оба
+ *      зонда = семейство cat → подключение cat-протоколом БЕЗ ожиданий;
+ *   3. сырой текст «Timeout waiting for notification» нигде не виден,
+ *      баннера cat-hint больше не существует;
+ *   4. отмена выбора устройства (закрыт пикер) — тихо, без тостов/чипов;
  *   5. нет pageerror.
- *
- * Фейковый Bluetooth: стаб-устройство с сервисом ae30 и характеристиками
- * ae01/ae02/ae03, которые ничего не отвечают — ровно поведение «котикового»
- * клона в MXW01-драйвере (печать падает через ~5 с по таймауту статуса).
  */
 const { chromium } = require("playwright");
 const fs = require("fs");
@@ -56,56 +51,47 @@ async function dismissPopups(page) {
   }
 }
 
-async function openSettings(page) {
-  for (let i = 0; i < 4; i++) {
-    await dismissPopups(page);
-    await page.evaluate(() => {
-      const btn = document.querySelector('header button[title="Настройки"], header button[title="Settings"]');
-      if (btn) btn.click();
-    });
-    try {
-      await page.waitForSelector('[data-testid="test-page"]', { timeout: 6000 });
-      return;
-    } catch {
-      await page.keyboard.press("Escape");
-      await page.waitForTimeout(500);
-    }
-  }
-  throw new Error("Не удалось открыть Настройки");
-}
-
-/* Стаб «котикового клона в MXW01-драйвере»: сервис ae30 есть, характеристики
- * есть, но ни один статус-запрос не отвечает (нотификации не приходят). */
+/* Стаб «молчаливого котикового клона»: сервис ae30 (ae01/ae02/ae03),
+ * записи принимаются, нотификации НЕ приходят никогда. Детект: тишина на
+ * оба зонда + есть ae03 → кандидат MXW01; рукопожатие 0xa1 молчит →
+ * автоматический откат к cat. */
 const FAKE_BT = `
 (() => {
-  const mkChar = () => ({
-    properties: { write: true, writeWithoutResponse: true, read: true, notify: false, indicate: false },
-    uuid: "0000ae01-0000-1000-8000-00805f9b34fb",
+  const mkChar = (uuid) => ({
+    properties: { write: true, writeWithoutResponse: true, read: true, notify: uuid === "ae02", indicate: false },
+    uuid: "0000" + uuid + "-0000-1000-8000-00805f9b34fb",
     value: null,
     writeValue: async () => {},
     writeValueWithoutResponse: async () => {},
     writeValueWithResponse: async () => {},
     readValue: async () => new DataView(new ArrayBuffer(1)),
-    startNotifications: async () => mkChar(),
-    stopNotifications: async () => mkChar(),
+    startNotifications: async () => mkChar(uuid),
+    stopNotifications: async () => mkChar(uuid),
     addEventListener: () => {},
     removeEventListener: () => {},
   });
-  const chars = { control: mkChar(), notify: mkChar(), data: mkChar() };
+  const chars = { ae01: mkChar("ae01"), ae02: mkChar("ae02"), ae03: mkChar("ae03") };
+  /* uuid приходит и числом (0xae30), и полной строкой — нормализуем */
+  const hexOf = (u) => (typeof u === "number" ? u.toString(16) : String(u).toLowerCase().slice(4, 8));
   const service = {
     uuid: "0000ae30-0000-1000-8000-00805f9b34fb",
     getCharacteristic: async (uuid) => {
-      const u = String(uuid).toLowerCase();
-      if (u.includes("ae02")) return chars.notify;
-      if (u.includes("ae03")) return chars.data;
-      return chars.control; // ae01 и всё прочее
+      const u = hexOf(uuid);
+      if (u === "ae02") return chars.ae02;
+      if (u === "ae03") return chars.ae03;
+      return chars.ae01; // ae01 и всё прочее
     },
   };
   const server = {
     connected: true,
     connect: async () => server,
     disconnect: () => { server.connected = false; },
-    getPrimaryService: async () => service,
+    getPrimaryService: async (uuid) => {
+      const u = hexOf(uuid);
+      if (u === "ae30" || u === "af30") return service;
+      throw new Error("NotFoundError: service " + uuid);
+    },
+    getPrimaryServices: async () => [service],
     getServices: async () => [service],
   };
   const device = {
@@ -124,7 +110,7 @@ const FAKE_BT = `
 })();
 `;
 
-/* Стаб «пользователь отменил выбор устройства» — обычная ошибка без таймаута */
+/* Стаб «пользователь закрыл пикер» */
 const CANCEL_BT = `
 (() => {
   try {
@@ -138,80 +124,77 @@ const CANCEL_BT = `
 
 (async () => {
   const browser = await chromium.launch();
+  browser.on("disconnected", () => console.log("  [dbg] БРАУЗЕР отключился"));
 
-  /* ---------- Сценарий A: котиковый клон → таймаут при печати → баннер -- */
+  /* ---------- A: молчаливый клон → авто-фолбэк MXW01 → cat --------------- */
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await ctx.addInitScript(FAKE_BT);
     const page = await ctx.newPage();
     const errors = [];
     page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("close", () => console.log("  [dbg] страница A закрыта"));
+    page.on("crash", () => console.log("  [dbg] страница A СРУШИЛАСЬ"));
 
     await page.goto(BASE, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("header", { timeout: 30000 });
     await dismissPopups(page);
 
     ok((await page.locator('[data-testid="cat-hint-banner"]').count()) === 0,
-      "A: до печати баннера нет");
+      "A: баннера cat-hint больше не существует в DOM");
 
-    // Подключение через BLE (MXW01): стаб проходит — драйвер «подключился»
+    // Один клик: зонды детекта (тишина на статус MXW01 → это не MXW01) →
+    // cat-протокол → оранжевый чип. Без второго клика и без диалогов.
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="ble-connect"]');
+      return b && !b.disabled;
+    }, { timeout: 15000 });
+    const t0 = Date.now();
     await page.locator('[data-testid="ble-connect"]').click();
     await page.waitForFunction(
-      () => document.querySelectorAll("header span.bg-green-500").length === 1,
-      { timeout: 15000 }
+      () => document.querySelectorAll("header span.bg-orange-600").length === 1,
+      { timeout: 30000 }
     );
-    ok(true, "A: подключение прошло (зелёный чип) — как с реальным клоном");
+    const elapsed = Date.now() - t0;
+    ok(true, `A: молчаливый клон подключён cat-протоколом автоматически (${elapsed} мс)`);
+    ok(elapsed < 10000, `A: без 5-секундного ожидания MXW01-рукопожатия (${elapsed} мс < 10 с)`);
 
-    // Печать тест-страницы: requestStatus (0xa1) молчит → таймаут ~5 с
-    await openSettings(page);
-    await page.locator('[data-testid="test-page"]').click();
-    await page.waitForTimeout(7000);
-
-    // Тост с понятной подсказкой (вместо сырого «Timeout waiting…»)
+    await page.waitForTimeout(1500);
     const toastText = await page.evaluate(() => {
       const els = Array.from(document.querySelectorAll('[role="status"], [data-state] li, li[data-state]'));
       return els.map((e) => e.textContent || "").join(" | ");
     });
-    ok(/did not answer MXW01 commands|не ответил на команды MXW01/.test(toastText),
-      "A: в тосте понятная подсказка вместо сырого таймаута");
     ok(!/Timeout waiting for notification/.test(toastText),
-      "A: сырой текст таймаута в тост не просачивается");
+      "A: сырой текст таймаута нигде не виден");
 
-    // Закрыть Настройки (Escape может потребоваться дважды — фокус в тосте),
-    // дождаться исчезновения overlay диалога, потом дать тосту уйти
-    for (let i = 0; i < 3; i++) {
-      const stillOpen = await page.evaluate(() => !!document.querySelector('[data-slot="dialog-overlay"]'));
-      if (!stillOpen) break;
-      await page.keyboard.press("Escape");
+    // Диагностика (cat): профиль AE30 в журнале
+    let opened = false;
+    for (let i = 0; i < 4 && !opened; i++) {
+      if (page.isClosed()) break;
+      console.log(`  [dbg] шаг ${i}: открываю настройки`);
+      await page.evaluate(() => {
+        const btn = document.querySelector('header button[title="Настройки"], header button[title="Settings"]');
+        if (btn) btn.click();
+      });
       try {
-        await page.waitForFunction(() => !document.querySelector('[data-slot="dialog-overlay"]'), { timeout: 3000 });
-      } catch {}
+        await page.waitForSelector('[data-testid="cat-diagnostics-open"]', { timeout: 4000 });
+        // Кнопка глубоко внизу диалога — обычный клик не достаёт до вьюпорта,
+        // поэтому жмём программно (React onClick срабатывает как от клика)
+        await page.evaluate(() => {
+          const el = document.querySelector('[data-testid="cat-diagnostics-open"]');
+          el?.scrollIntoView({ block: "center" });
+          el?.click();
+        });
+        opened = true;
+      } catch (e) {
+        if (page.isClosed()) break;
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(500);
+      }
     }
-    await page.waitForFunction(() => !document.querySelector('[data-slot="dialog-overlay"]'), { timeout: 8000 });
-    await page.waitForTimeout(4500); // тост исчезает сам и не мешает клику
-    const banner = page.locator('[data-testid="cat-hint-banner"]');
-    await banner.waitFor({ state: "visible", timeout: 10000 });
-    ok(true, "A: в шапке появился баннер-подсказка");
-    const bannerText = (await banner.innerText()).replace(/\s+/g, " ");
-    ok(/MX10/.test(bannerText) && /cat/i.test(bannerText),
-      `A: текст баннера про MX10/cat («${bannerText.slice(0, 70)}…»)`);
-    ok((await banner.locator('[data-testid="cat-hint-switch"]').count()) === 1,
-      "A: в баннере есть кнопка переключения");
-    ok((await banner.locator('[data-testid="cat-hint-close"]').count()) === 1,
-      "A: в баннере есть крестик");
-
-    await page.screenshot({ path: path.join(WORK, "v162-banner.png") });
-
-    // Переключение на MX10 (cat) прямо из баннера: стаб → подключение проходит
-    await banner.locator('[data-testid="cat-hint-switch"]').click();
-    await page.waitForTimeout(3000);
-    const selText = (await page.locator('[data-testid="transport-select"]').innerText()).replace(/\s+/g, " ");
-    ok(/MX10 \(cat\)/.test(selText), `A: транспорт переключился на «MX10 (cat)» (${selText})`);
-    ok((await page.locator('[data-testid="cat-hint-banner"]').count()) === 0,
-      "A: баннер скрыт после переключения");
-    // Фейковый GATT прошёл автопрофиль cat-транспорта → оранжевый чип «MX10»
-    const catChip = page.locator("header span.bg-orange-600");
-    ok((await catChip.count()) === 1, "A: cat-принтер подключён (оранжевый чип)");
+    await page.waitForTimeout(600);
+    const body = await page.evaluate(() => document.body.innerText);
+    ok(/AE30 \(cat/.test(body), "A: cat-транспорт поднял профиль AE30 (журнал диагностики; v1.0.67 — warm или полный)");
 
     await page.screenshot({ path: path.join(WORK, "v162-switched.png") });
     await ctx.close();
@@ -220,7 +203,7 @@ const CANCEL_BT = `
     if (errors.length) console.error(errors.join("\n"));
   }
 
-  /* ---------- Сценарий B: обычная ошибка → баннера НЕТ ------------------ */
+  /* ---------- B: отмена выбора устройства — тихо ------------------------- */
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await ctx.addInitScript(CANCEL_BT);
@@ -232,10 +215,22 @@ const CANCEL_BT = `
     await page.waitForSelector("header", { timeout: 30000 });
     await dismissPopups(page);
 
+    await page.waitForFunction(() => {
+      const b = document.querySelector('[data-testid="ble-connect"]');
+      return b && !b.disabled;
+    }, { timeout: 15000 });
     await page.locator('[data-testid="ble-connect"]').click();
     await page.waitForTimeout(3000);
     ok((await page.locator('[data-testid="cat-hint-banner"]').count()) === 0,
-      "B: при обычной ошибке подключения баннера нет");
+      "B: баннера нет (и не будет)");
+    ok((await page.locator("header span.bg-orange-600").count()) === 0 &&
+       (await page.locator("header span.bg-green-500").count()) === 0,
+      "B: при отмене выбора чипы не появляются");
+    const toastText = await page.evaluate(() => {
+      const els = Array.from(document.querySelectorAll('[role="status"], [data-state] li, li[data-state]'));
+      return els.map((e) => e.textContent || "").join(" | ");
+    });
+    ok(!/hprt-ble/.test(toastText), "B: внутренние коды транспорта не светятся в тостах");
 
     await ctx.close();
     ok(errors.length === 0, `B: нет pageerror (${errors.length})`);

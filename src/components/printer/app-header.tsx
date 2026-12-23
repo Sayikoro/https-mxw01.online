@@ -33,11 +33,19 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { usePrinter } from "@/lib/printer/printer-context";
+import { usePrinter, NOT_MXW01_CODE } from "@/lib/printer/printer-context";
 import { plural } from "@/lib/printer/i18n";
 import { useUsbPrinter } from "@/lib/printer/usb/usb-printer-context";
 import { useHprtPrinter } from "@/lib/printer/hprt/hprt-printer-context";
 import { useCatPrinter } from "@/lib/printer/cat/cat-printer-context";
+import {
+  pickBleDevice,
+  detectMxGattFamilyEx,
+  HprtBleError,
+  type MxWarmSession,
+} from "@/lib/printer/hprt/ble-transport";
+import { useAppModules, MODULE_DEFS } from "@/lib/printer/modules";
+import { useAdminPrinterParams } from "@/lib/printer/admin-params";
 import { usbPosHeadDots, USB_POS_MAX_PRINT_MM } from "@/lib/printer/usb/raster";
 import { useTheme, applyTheme } from "@/lib/printer/theme";
 import type { ThemeSetting } from "@/lib/printer/theme";
@@ -160,6 +168,16 @@ function TransportSelect({
   const usb = useUsbPrinter();
   const hprt = useHprtPrinter();
   const { posEnabled } = usePosFlag();
+  /* v1.0.67: транспорт HPRT виден только с включённым модулем «hprt»,
+   * POS-USB — с «pos-usb» И экспериментальным свитчем. Текущий транспорт
+   * отключённого модуля автоматически уводится на Bluetooth. */
+  const { modules } = useAppModules();
+  const hprtOn = modules.hprt;
+  const posOn = modules["pos-usb"];
+  React.useEffect(() => {
+    if (usb.transport === "hprt" && !hprtOn) usb.setTransport("ble");
+    if (usb.transport === "usb" && !(posEnabled && posOn)) usb.setTransport("ble");
+  }, [usb.transport, hprtOn, posOn, posEnabled]);
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -195,26 +213,25 @@ function TransportSelect({
       disabled: false,
     },
     // - HPRT (v1.0.55): этикеточный принтер по Bluetooth (T260LR) —
-    //   обычный транспорт, без экспериментального флага -
-    {
-      value: "hprt",
-      icon: <Printer className="h-4 w-4" />,
-      label: t("dock.typeHprt"),
-      desc: t("dock.typeHprtDesc"),
-      disabled: false,
-    },
-    // - MX10 (v1.0.61): «котиковый» cat-протокол (порт thermy) —
-    //   MX10/MX*/GB03 и родственные дешёвые принтеры -
-    {
-      value: "cat",
-      icon: <Cat className="h-4 w-4" />,
-      label: t("dock.typeCat"),
-      desc: t("dock.typeCatDesc"),
-      disabled: false,
-    },
-    // - POS скрыт за экспериментальным флагом: без свитча в Настройках
-    //   весь POS-функционал недоступен (v1.0.48) -
-    ...(posEnabled
+    //   обычный транспорт, без экспериментального флага. v1.0.67: пункт
+    //   виден только с включённым модулем «HPRT» (Настройки → Модули) -
+    ...(hprtOn
+      ? [
+          {
+            value: "hprt" as const,
+            icon: <Printer className="h-4 w-4" />,
+            label: t("dock.typeHprt"),
+            desc: t("dock.typeHprtDesc"),
+            disabled: false,
+          },
+        ]
+      : []),
+    // - v1.0.66: отдельный вариант «MX10 (cat)» слился с Bluetooth — одна
+    //   кнопка сама определяет семейство принтера (MXW01 или «котиковый»)
+    //   по GATT-зондам и подключает нужный протокол -
+    // - POS скрыт за экспериментальным флагом И модулем «POS-USB» (v1.0.67):
+    //   без обоих переключателей весь POS-функционал недоступен -
+    ...(posEnabled && posOn
       ? [
           {
             value: "usb" as const,
@@ -389,12 +406,18 @@ export function AppHeader({
   lang: Lang;
   setLang: (l: Lang) => void;
 }) {
-  const { status, deviceName, statusMessage, printerState, lastError, notMxw01Hint, connect, disconnect, printCanvas } =
+  const { status, deviceName, statusMessage, printerState, lastError, connect, connectDevice, disconnect, printCanvas } =
     usePrinter();
   const usb = useUsbPrinter();
   const hprt = useHprtPrinter();
   const cat = useCatPrinter();
   const { posEnabled, setPosEnabled: writePosFlag } = usePosFlag();
+  /* v1.0.67: модульный реестр — gating секций настроек (HPRT, POS) */
+  const { modules: modState, setModule, isEnabled } = useAppModules();
+  /* v1.0.68: критические параметры печати — из админки (блок «просмотр») */
+  const adminParams = useAdminPrinterParams();
+  const hprtOn = modState.hprt;
+  const posOn = modState["pos-usb"];
   const { theme, setTheme } = useTheme();
   const { quality, setPreviewQuality } = usePreviewQuality();
   const { toast } = useToast();
@@ -450,30 +473,10 @@ export function AppHeader({
     return () => window.clearTimeout(timer);
   }, [resetArmed]);
 
-  /* Предупреждение «это не MXW01, а котиковый принтер» (v1.0.62): появляется
-   * после таймаута статуса, закрывается крестиком и сбрасывается сам */
-  const [catHintClosed, setCatHintClosed] = useState(false);
-  useEffect(() => {
-    if (!notMxw01Hint) setCatHintClosed(false);
-  }, [notMxw01Hint]);
-  /** Переключение на cat прямо из баннера: клик — уже user gesture,
-   * так что можно сразу открыть диалог Bluetooth */
-  const handleSwitchToCat = async () => {
-    setCatHintClosed(true);
-    /* Разорвать MXW01-соединение: иначе клиент остаётся подписанным на
-     * нотификации и занимает слот котикового принтера */
-    try {
-      await disconnect();
-    } catch {
-      /* уже разорвано */
-    }
-    usb.setTransport("cat");
-    try {
-      await cat.connect();
-    } catch {
-      /* ошибки подключения видны в чипе/тосте cat-транспорта */
-    }
-  };
+  /* Предупреждение «это не MXW01, а котиковый принтер» (v1.0.62) упразднено
+   * в v1.0.66: объединённая Bluetooth-кнопка сама определяет семейство
+   * принтера по GATT-зондам и подключает нужный протокол — баннера с
+   * переключением на MX10 (cat) больше не нужно. */
 
   /* Предупреждение: браузер без Web Bluetooth */
   const [bleManual, setBleManual] = useState(false);
@@ -529,6 +532,64 @@ export function AppHeader({
     }
   };
 
+  /** v1.0.66: ОБЪЕДИНЁННАЯ Bluetooth-кнопка — MXW01 и вся MX-серия одним кликом.
+   *  Пикер открывается один раз, семейство принтера определяется GATT-зондами
+   *  (22 21 … → MXW01, 51 78 … → cat), затем устройство подключается нужным
+   *  протоколом. Если MXW01-рукопожатие не ответило — автоматический откат
+   *  к cat-протоколу на ТОМ ЖЕ устройстве, без повторного выбора.
+   *  v1.0.67: GATT-сессия детекта НЕ закрывается, а «теплой» передаётся
+   *  cat-транспорту (MxWarmSession) — без второго gatt.connect, который
+   *  дешёвая прошивка MX-клонов часто отказывает («профиль есть —
+   *  подключения нет»). Для MXW01 сессия закрывается — драйвер открывает свою. */
+  const handleConnectBle = async () => {
+    if (!cat.supported || cat.status === "connecting" || status === "connecting") return;
+    setConnecting(true);
+    try {
+      const dev = await pickBleDevice();
+      const det = await detectMxGattFamilyEx(dev);
+      if (det.family === "cat") {
+        /* Транспорт «cat» — внутренний маркер «подключён котиковый»: вкладки
+         * и тест-страница печатают cat-контекстом, чип — оранжевый */
+        usb.setTransport("cat");
+        const warm: MxWarmSession | null =
+          det.server && det.tx
+            ? { server: det.server, serviceUuid: det.serviceUuid, tx: det.tx, rx: det.rx }
+            : null;
+        await cat.connectPreset(dev, warm);
+      } else {
+        /* Тёплая сессия детекта драйверу MXW01 не нужна — закрываем,
+         * драйвер откроет свою (проверено, переподключение MXW01 держит) */
+        try {
+          det.server?.disconnect();
+        } catch {
+          /* уже разорвано */
+        }
+        usb.setTransport("ble");
+        try {
+          await connectDevice(dev);
+        } catch (e) {
+          if ((e as { code?: string })?.code !== NOT_MXW01_CODE) throw e;
+          /* Зонд молчал/ответ не разобран, и рукопожатие MXW01 не прошло —
+             значит это «котиковый»: подключаем cat-протоколом. Сессия уже
+             закрыта — cat-транспорт подключается с нуля (с повторами). */
+          usb.setTransport("cat");
+          await cat.connectPreset(dev);
+        }
+      }
+    } catch (e) {
+      /* Пользователь закрыл диалог выбора устройства — не ошибка */
+      if (e instanceof HprtBleError && e.key === "cancelled") return;
+      if ((e as { name?: string })?.name === "NotFoundError") return;
+      if (e instanceof HprtBleError) {
+        toast({ title: t("cat.err.connectFailed"), variant: "destructive" });
+        return;
+      }
+      toast({ title: (e as Error)?.message ?? t("cat.err.connectFailed"), variant: "destructive" });
+    } finally {
+      setConnecting(false);
+    }
+  };
+
   /** Кнопка «Подключить»: путь зависит от выбранного типа принтера */
   const handleConnectClick = async () => {
     // - HPRT (v1.0.55): этикеточный принтер по Bluetooth, свой контекст -
@@ -544,17 +605,9 @@ export function AppHeader({
       }
       return;
     }
-    // - MX10 (v1.0.61): cat-протокол по Bluetooth, свой контекст -
-    if (usb.transport === "cat") {
-      if (!cat.supported || cat.status === "connecting") return;
-      try {
-        await cat.connect();
-      } catch (e) {
-        toast({
-          title: (e as Error)?.message ?? t("cat.err.connectFailed"),
-          variant: "destructive",
-        });
-      }
+    // - v1.0.66: BLE и cat объединены в одну кнопку (автодетект семейства) -
+    if (usb.transport === "ble" || usb.transport === "cat") {
+      await handleConnectBle();
       return;
     }
     if (usb.transport === "usb") {
@@ -839,7 +892,8 @@ export function AppHeader({
   const usbConnected = usb.transport === "usb" && usb.hasDevice;
   const hprtConnected =
     usb.transport === "hprt" && (hprt.status === "connected" || hprt.status === "printing");
-  // - MX10 (v1.0.61): свой чип статуса в оранжевой гамме -
+  // - v1.0.66: чип «котикового» на объединённой кнопке — транспорт «cat»
+  //   выставляется сам при детекте cat-семейства (MX10 и родня) -
   const catConnected =
     usb.transport === "cat" && (cat.status === "connected" || cat.status === "printing");
 
@@ -959,23 +1013,22 @@ export function AppHeader({
                 connecting ||
                 (usb.transport === "usb" && (usb.connecting || !usb.supported)) ||
                 (usb.transport === "hprt" && (hprt.status === "connecting" || !hprt.supported)) ||
-                (usb.transport === "cat" && (cat.status === "connecting" || !cat.supported))
+                ((usb.transport === "ble" || usb.transport === "cat") &&
+                  (status === "connecting" || cat.status === "connecting" || !cat.supported))
               }
               data-testid={
                 usb.transport === "usb"
                   ? "usb-connect"
                   : usb.transport === "hprt"
                     ? "hprt-connect"
-                    : usb.transport === "cat"
-                      ? "cat-connect"
-                      : "ble-connect"
+                    : "ble-connect" /* v1.0.66: cat слился с Bluetooth — одна кнопка */
               }
               title={
                 usb.transport === "usb" && !usb.supported
                   ? t("usb.unsupported")
                   : usb.transport === "hprt" && !hprt.supported
                     ? t("hprt.unsupported")
-                    : usb.transport === "cat" && !cat.supported
+                    : (usb.transport === "ble" || usb.transport === "cat") && !cat.supported
                       ? t("cat.unsupported")
                       : undefined
               }
@@ -985,19 +1038,18 @@ export function AppHeader({
                   ? "bg-blue-600 hover:bg-blue-700 dark:bg-blue-600 dark:hover:bg-blue-700"
                   : usb.transport === "hprt"
                     ? "bg-violet-600 hover:bg-violet-700 dark:bg-violet-600 dark:hover:bg-violet-700"
-                    : usb.transport === "cat"
-                      ? "bg-orange-600 hover:bg-orange-700 dark:bg-orange-600 dark:hover:bg-orange-700"
-                      : "bg-green-600 hover:bg-green-700 dark:bg-green-600 dark:hover:bg-green-700"
+                    : "bg-green-600 hover:bg-green-700 dark:bg-green-600 dark:hover:bg-green-700"
               )}
             >
-              {connecting || usb.connecting || hprt.status === "connecting" || cat.status === "connecting" ? (
+              {connecting ||
+              usb.connecting ||
+              hprt.status === "connecting" ||
+              ((usb.transport === "ble" || usb.transport === "cat") && cat.status === "connecting") ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : usb.transport === "usb" ? (
                 <Usb className="h-3.5 w-3.5" />
               ) : usb.transport === "hprt" ? (
                 <Printer className="h-3.5 w-3.5" />
-              ) : usb.transport === "cat" ? (
-                <Cat className="h-3.5 w-3.5" />
               ) : (
                 <Bluetooth className="h-3.5 w-3.5" />
               )}
@@ -1009,13 +1061,9 @@ export function AppHeader({
                   ? hprt.supported
                     ? t("header.connect")
                     : t("header.noBluetooth")
-                  : usb.transport === "cat"
-                    ? cat.supported
-                      ? t("header.connect")
-                      : t("header.noBluetooth")
-                    : status === "unsupported"
-                      ? t("header.noBluetooth")
-                      : t("header.connect")}
+                  : !cat.supported
+                    ? t("header.noBluetooth")
+                    : t("header.connect")}
             </Button>
           )}
 
@@ -1145,8 +1193,12 @@ export function AppHeader({
                     aria-label={t("set.posBeta")}
                     onCheckedChange={(v) => {
                       // - Выключение: транспорт «usb» недоступен — уводим на BLE,
-                      //   чтобы кнопка «Печать» не осталась на скрытом транспорте -
+                      //   чтобы кнопка «Печать» не осталась на скрытом транспорте.
+                      //   v1.0.67: включение автоматически включает и модуль
+                      //   «POS-USB» (в Настройках → Модули), чтобы поведение
+                      //   совпадало со старыми версиями —
                       writePosFlag(v);
+                      if (v && !modState["pos-usb"]) setModule("pos-usb", true);
                       if (!v && usb.transport === "usb") usb.setTransport("ble");
                     }}
                   />
@@ -1156,82 +1208,52 @@ export function AppHeader({
                 </p>
               </div>
 
-              {posEnabled && (
-                <>
-                  <div className="border-t border-slate-200 dark:border-slate-800" />
+              {/* — v1.0.68: блок «Печать по USB» (инверсия + DPI) удалён из
+                  настроек — оба параметра критические и задаются в админке
+                  (/admin → Настройки → «Печать — критические параметры»);
+                  значения видны ниже в блоке «Критические параметры печати» — */}
 
-                  {/* Печать по USB: инверсия цветов канваса (v1.0.38) — негатив
-                      применяется к растру перед отправкой (ESC/POS и TSPL);
-                      выравнивание по левому краю — всегда, без настройки */}
-                  <div className="space-y-2">
+              {/* — v1.0.67: МОДУЛИ — управление составом программы. Отключение
+                  модуля скрывает только его интерфейс (вкладки, транспорты,
+                  настройки) — данные и остальная работа не затрагиваются. — */}
+              <div className="space-y-2">
                 <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  {t("set.printUsbTitle")}
+                  {t("mod.title")}
                 </div>
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("set.usbInvert")}
+                {MODULE_DEFS.map((d) => (
+                  <div
+                    key={d.id}
+                    className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
+                        {t(d.labelKey)}
+                      </div>
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                        {t(d.descKey)}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {usb.invert ? t("set.usbInvertOn") : t("set.usbInvertOff")}
-                    </div>
+                    <Switch
+                      checked={modState[d.id]}
+                      data-testid={`module-${d.id}`}
+                      aria-label={t(d.labelKey)}
+                      onCheckedChange={(v) => setModule(d.id, v)}
+                    />
                   </div>
-                  <Switch
-                    checked={usb.invert}
-                    data-testid="usb-invert"
-                    aria-label={t("set.usbInvert")}
-                    onCheckedChange={(v) => usb.setInvert(v)}
-                  />
-                </div>
+                ))}
                 <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
-                  {t("set.usbInvertHint")}
+                  {t("mod.hint")}
                 </p>
-                {/* Разрешение печати (v1.0.43): DPI головки — пресеты 203/300/600.
-                    Влияет на растеризацию TSPL (точек на мм); ESC/POS подгоняет
-                    растр под ширину головки независимо от DPI */}
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("usb.dpi")}
-                    </div>
-                    <div className="text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
-                      {usb.dpi} dpi · {(usb.dpi / 25.4).toFixed(1)} {t("usb.dotsMm")}
-                    </div>
-                    {/* v1.0.45: печатная ширина из спецификации BP21 — 54 мм × dpi/25.4 */}
-                    <div
-                      className="text-[11px] tabular-nums text-slate-400 dark:text-slate-500"
-                      data-testid="usb-head-dots"
-                    >
-                      {t("usb.headDots")}: {headDots}{' '}
-                      {plural(lang, headDots, ["точка", "точки", "точек"], ["dot", "dots"])} ·{' '}
-                      {USB_POS_MAX_PRINT_MM} {t("usb.mm")}
-                    </div>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {[203, 300, 600].map((v) => (
-                      <ChoiceBadge
-                        key={v}
-                        active={usb.dpi === v}
-                        title={`${v} dpi`}
-                        onClick={() => usb.setDpi(v)}
-                        testid={`usb-dpi-${v}`}
-                      >
-                        {v}
-                      </ChoiceBadge>
-                    ))}
-                  </div>
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
-                  {t("usb.dpiHint")}
-                </p>
-                  </div>
-                </>
-              )}
+              </div>
+
+              <div className="border-t border-slate-200 dark:border-slate-800" />
 
               {/* — HPRT (v1.0.55): этикеточный принтер по Bluetooth (T260LR).
                   Носитель linerless (рулон без подложки) по умолчанию,
                   переключение на этикетки с зазором; язык команд TSPL/ESC-POS;
-                  «Диагностика Bluetooth» — подбор GATT-профиля и raw-консоль — */}
+                  «Диагностика Bluetooth» — подбор GATT-профиля и raw-консоль.
+                  v1.0.67: секция видна только с включённым модулем «HPRT» — */}
+              {hprtOn && (
               <div className="space-y-2">
                 <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {t("set.hprtTitle")}
@@ -1312,83 +1334,9 @@ export function AppHeader({
                     />
                   </div>
                 )}
-                {/* Язык команд: TSPL (этикетки, по умолчанию) / ESC/POS (чеки) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0 text-xs font-medium text-slate-700 dark:text-slate-200">
-                    {t("hprt.protocol")}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <ChoiceBadge
-                      active={hprt.protocol === "tspl"}
-                      title="TSPL"
-                      onClick={() => hprt.setProtocol("tspl")}
-                      testid="hprt-protocol-tspl"
-                    >
-                      TSPL
-                    </ChoiceBadge>
-                    <ChoiceBadge
-                      active={hprt.protocol === "escpos"}
-                      title="ESC/POS"
-                      onClick={() => hprt.setProtocol("escpos")}
-                      testid="hprt-protocol-escpos"
-                    >
-                      ESC/POS
-                    </ChoiceBadge>
-                  </div>
-                </div>
-                {/* Плотность TSPL 0…15 (больше — темнее) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0 text-xs font-medium text-slate-700 dark:text-slate-200">
-                    {t("hprt.density")}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {[6, 8, 10, 12].map((v) => (
-                      <ChoiceBadge
-                        key={v}
-                        active={hprt.density === v}
-                        title={`${t("hprt.density")} ${v}`}
-                        onClick={() => hprt.setDensity(v)}
-                        testid={`hprt-density-${v}`}
-                      >
-                        {v}
-                      </ChoiceBadge>
-                    ))}
-                  </div>
-                </div>
-                {/* Инверсия канваса — как у POS-USB (негатив перед бинаризацией) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("hprt.invert")}
-                    </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {hprt.invert ? t("set.usbInvertOn") : t("set.usbInvertOff")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={hprt.invert}
-                    data-testid="hprt-invert"
-                    aria-label={t("hprt.invert")}
-                    onCheckedChange={(v) => hprt.setInvert(v)}
-                  />
-                </div>
-                {/* Чёткая печать: гамма-усиление до бинаризации (v1.0.41) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("hprt.hq")}
-                    </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {hprt.hq ? t("common.enabled") : t("common.disabled")}
-                    </div>
-                  </div>
-                  <Switch
-                    checked={hprt.hq}
-                    data-testid="hprt-hq"
-                    aria-label={t("hprt.hq")}
-                    onCheckedChange={(v) => hprt.setHq(v)}
-                  />
-                </div>
+                {/* — v1.0.68: язык команд/плотность/инверсия/чёткая печать
+                    удалены из настроек — критические параметры, задаются
+                    в админке (значения — в блоке ниже) — */}
                 <Button
                   variant="outline"
                   size="sm"
@@ -1403,10 +1351,12 @@ export function AppHeader({
                   {t("set.hprtUsbHint")}
                 </p>
               </div>
+              )}
 
-              {/* — MX10 (v1.0.61): cat-протокол (порт thermy). Скорость и
-                  энергия — как в print_defaults thermy; диагностика — та же
-                  raw-консоль, что у HPRT — */}
+              {/* — MX10 (v1.0.61): cat-протокол (порт thermy). Критические
+                  параметры (скорость/энергия/прогон) с v1.0.68 задаются
+                  в админке; здесь — значения и та же raw-консоль диагностики,
+                  что у HPRT — */}
               <div className="space-y-2">
                 <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {t("set.catTitle")}
@@ -1414,63 +1364,12 @@ export function AppHeader({
                 <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("cat.speed")}
+                      {t("cat.speed")} · {t("cat.energy")} · {t("cat.extraFeed")}
                     </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {t("cat.speedHint")}
-                    </div>
-                  </div>
-                  <input
-                    type="number"
-                    min={1}
-                    max={127}
-                    value={cat.speed}
-                    data-testid="cat-speed"
-                    aria-label={t("cat.speed")}
-                    onChange={(e) => cat.setSpeed(Number(e.target.value))}
-                    className={NUM_CLS}
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("cat.energy")}
-                    </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {t("cat.energyHint")}
+                    <div className="text-[11px] tabular-nums text-slate-400 dark:text-slate-500">
+                      {cat.speed} · {cat.energy} · {cat.extraFeed}
                     </div>
                   </div>
-                  <input
-                    type="number"
-                    min={1000}
-                    max={15000}
-                    step={250}
-                    value={cat.energy}
-                    data-testid="cat-energy"
-                    aria-label={t("cat.energy")}
-                    onChange={(e) => cat.setEnergy(Number(e.target.value))}
-                    className={NUM_CLS}
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted p-2.5">
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      {t("cat.extraFeed")}
-                    </div>
-                    <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                      {t("cat.extraFeedHint")}
-                    </div>
-                  </div>
-                  <input
-                    type="number"
-                    min={0}
-                    max={1000}
-                    value={cat.extraFeed}
-                    data-testid="cat-feed"
-                    aria-label={t("cat.extraFeed")}
-                    onChange={(e) => cat.setExtraFeed(Number(e.target.value))}
-                    className={NUM_CLS}
-                  />
                 </div>
                 <Button
                   variant="outline"
@@ -1484,6 +1383,47 @@ export function AppHeader({
                 </Button>
                 <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
                   {t("set.catHint")}
+                </p>
+              </div>
+
+              <div className="border-t border-slate-200 dark:border-slate-800" />
+
+              {/* — v1.0.68: критические параметры печати. Задаются владельцем
+                  сайта в админке (/admin → Настройки → «Печать — критические
+                  параметры»), сайт получает их из /admin/?api=params и
+                  применяет ко всем протоколам. Здесь — только просмотр
+                  текущих значений, менять их на фронте больше нельзя — */}
+              <div className="space-y-2" data-testid="crit-params">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {t("set.critTitle")}
+                  </div>
+                  <a
+                    data-testid="crit-admin-link"
+                    href="/admin/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                  >
+                    {t("set.critLink")}
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                </div>
+                <div className="rounded-lg bg-muted p-2.5 text-[11px] leading-relaxed tabular-nums text-slate-500 dark:text-slate-400">
+                  <div>
+                    MX: {adminParams.catSpeed} / {adminParams.catEnergy} / {adminParams.catFeed}
+                  </div>
+                  <div>
+                    HPRT: {adminParams.hprtDensity} · {adminParams.hprtProtocol.toUpperCase()}
+                    {adminParams.hprtInvert ? " · inv" : ""}
+                    {adminParams.hprtHq ? " · hq" : ""}
+                  </div>
+                  <div>
+                    POS: {adminParams.usbDpi} dpi{adminParams.usbInvert ? " · inv" : ""}
+                  </div>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+                  {t("set.critHint")}
                 </p>
               </div>
 
@@ -1990,36 +1930,9 @@ export function AppHeader({
         </div>
       </div>
 
-      {/* v1.0.62: «Похоже, это MX10/GB03» — после таймаута статуса MXW01.
-          Показываем на BLE-транспорте, пока пользователь не закрыл подсказку */}
-      {notMxw01Hint && usb.transport === "ble" && !catHintClosed && (
-        <div
-          data-testid="cat-hint-banner"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 md:px-4 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200"
-        >
-          <Cat className="h-4 w-4 shrink-0 text-orange-600 dark:text-orange-400" />
-          <p className="min-w-0 flex-1 leading-relaxed">{t("pc.maybeCatBanner")}</p>
-          <Button
-            size="sm"
-            data-testid="cat-hint-switch"
-            className="h-7 shrink-0 gap-1.5 rounded-full bg-orange-600 px-3 text-xs font-medium text-white shadow-sm hover:bg-orange-700 dark:bg-orange-600 dark:hover:bg-orange-700"
-            onClick={() => void handleSwitchToCat()}
-          >
-            <Cat className="h-3.5 w-3.5" />
-            {t("pc.maybeCatSwitch")}
-          </Button>
-          <button
-            type="button"
-            data-testid="cat-hint-close"
-            aria-label={t("pc.maybeCatClose")}
-            title={t("pc.maybeCatClose")}
-            className="shrink-0 rounded-full p-1 text-amber-500 transition-colors hover:bg-amber-100 hover:text-amber-700 dark:hover:bg-amber-900/50 dark:hover:text-amber-300"
-            onClick={() => setCatHintClosed(true)}
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      {/* v1.0.62: баннер «Похоже, это MX10/GB03» упразднён в v1.0.66 —
+          объединённая Bluetooth-кнопка сама определяет семейство принтера
+          и подключает нужный протокол, переключаться вручную не нужно */}
 
       {/* Предупреждение: браузер без Web Bluetooth */}
       <BleWarningDialog t={t} open={bleOpen} onOpenChange={handleBleOpenChange} />

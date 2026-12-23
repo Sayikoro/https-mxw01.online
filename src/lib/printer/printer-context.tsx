@@ -28,6 +28,7 @@ import React, {
 import {
   ThermalPrinterClient,
   WebBluetoothAdapter,
+  type BluetoothDevice as Mxw01BtDevice,
 } from "mxw01-thermal-printer";
 import type { PrinterState } from "mxw01-thermal-printer";
 import type { Translator } from "@/lib/printer/i18n";
@@ -60,6 +61,10 @@ interface PrinterContextValue {
    *  — шапка показывает баннер с переключением на MX10 (cat) */
   notMxw01Hint: boolean;
   connect: () => Promise<void>;
+  /** v1.0.66: подключить УЖЕ выбранное объединённой кнопкой устройство.
+   *  Если рукопожатие MXW01 падает на «чужом» принтере (таймаут статуса),
+   *  ошибка получает код not-mxw01 — объединённая кнопка откатится к cat. */
+  connectDevice: (device: BluetoothDeviceLike) => Promise<void>;
   disconnect: () => Promise<void>;
   /**
    * Печать содержимого canvas.
@@ -74,6 +79,39 @@ export interface PrintCanvasOptions {
   dither?: "steinberg" | "bayer" | "atkinson" | "none";
   brightness?: number;
   intensity?: number;
+}
+
+/** Минимальная форма BluetoothDevice для объединённой кнопки (структурно
+ *  совместима и с реальным Web Bluetooth, и с GATT-стабами тестов) */
+export interface BluetoothDeviceLike {
+  id: string;
+  name?: string | null;
+  gatt?: unknown;
+}
+
+/** Код ошибки «это не MXW01» — объединённая кнопка по нему откатывается к cat */
+export const NOT_MXW01_CODE = "not-mxw01";
+
+/* --- v1.0.66: адаптер с заранее выбранным устройством ----------------------
+ * Объединённая Bluetooth-кнопка выбирает устройство ОДИН раз
+ * (pickBleDevice), определяет семейство по GATT-зондам и передаёт
+ * BluetoothDevice напрямую: драйвер не открывает свой пикер, а
+ * подключается к готовому устройству. Реализация — переопределение
+ * requestDevice(): клиент вызывает его первым делом в connect(), адаптер
+ * возвращает заготовку и запоминает её (connect() адаптера сверяет id). */
+class PresetDeviceAdapter extends WebBluetoothAdapter {
+  private preset: BluetoothDeviceLike;
+  constructor(preset: BluetoothDeviceLike) {
+    super();
+    this.preset = preset;
+  }
+  async requestDevice(): Promise<Mxw01BtDevice> {
+    /* Прячем приватное поле device базового класса: connect() адаптера
+     * требует, чтобы this.device был уже установлен и совпадал по id.
+     * Объект передаётся КАК ЕСТЬ (с реальным gatt) — только тип приведён. */
+    (this as unknown as { device: unknown }).device = this.preset;
+    return this.preset as unknown as Mxw01BtDevice;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -250,15 +288,54 @@ export function PrinterProvider({
       setStatusMessage("pc.connectFailed");
       if (NOT_MXW01_RE.test(raw)) {
         /* v1.0.62: вместо сырого «Timeout waiting for notification 0xa1» —
-         * понятная подсказка + баннер с переключением на MX10 (cat) */
+         * понятная подсказка; v1.0.66: ошибка с кодом — объединённая кнопка
+         * по нему автоматически откатывается к cat-протоколу */
         setNotMxw01Hint(true);
         setLastError(t("pc.maybeCatHint"));
-        throw new Error(t("pc.maybeCatHint"));
+        throw Object.assign(new Error(t("pc.maybeCatHint")), { code: NOT_MXW01_CODE });
       }
       setLastError(raw);
       throw e;
     }
   }, [attachListeners, ensureClient, status, t]);
+
+  /** v1.0.66: подключение к устройству, выбранному объединённой BLE-кнопкой
+   * (та же логика, что connect(), но без собственного пикера драйвера) */
+  const connectDevice = useCallback(
+    async (device: BluetoothDeviceLike) => {
+      if (status === "connecting" || status === "connected") return;
+      setLastError(null);
+      setNotMxw01Hint(false);
+      setStatus("connecting");
+      setStatusMessage("common.connecting");
+      const client = new ThermalPrinterClient(new PresetDeviceAdapter(device));
+      clientRef.current = client;
+      attachListeners(client);
+      try {
+        await client.connect();
+        setStatus("connected");
+        setStatusMessage("pc.connected");
+      } catch (e) {
+        const raw = (e as Error)?.message ?? String(e);
+        try {
+          await client.disconnect();
+        } catch {
+          /* уже разорвано */
+        }
+        clientRef.current = null;
+        setStatus("disconnected");
+        setStatusMessage("pc.connectFailed");
+        if (NOT_MXW01_RE.test(raw)) {
+          setNotMxw01Hint(true);
+          setLastError(t("pc.maybeCatHint"));
+          throw Object.assign(new Error(t("pc.maybeCatHint")), { code: NOT_MXW01_CODE });
+        }
+        setLastError(raw);
+        throw e;
+      }
+    },
+    [attachListeners, status, t]
+  );
 
   const disconnect = useCallback(async () => {
     const client = clientRef.current;
@@ -327,11 +404,12 @@ export function PrinterProvider({
       lastError,
       notMxw01Hint,
       connect,
+      connectDevice,
       disconnect,
       printCanvas,
       recheckSupport,
     }),
-    [status, supported, deviceName, statusMessage, printerState, lastError, notMxw01Hint, connect, disconnect, printCanvas, recheckSupport]
+    [status, supported, deviceName, statusMessage, printerState, lastError, notMxw01Hint, connect, connectDevice, disconnect, printCanvas, recheckSupport]
   );
 
   return <PrinterContext.Provider value={value}>{children}</PrinterContext.Provider>;

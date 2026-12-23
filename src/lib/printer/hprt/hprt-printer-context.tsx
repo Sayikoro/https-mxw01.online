@@ -11,8 +11,10 @@
  *       носитель linerless («LR»-рулон без подложки) — continuous по
  *       умолчанию, переключение на «gap» — для обычных этикеток;
  *    3. настройки в localStorage (mxw01-hprt-*): носитель, размеры
- *       этикетки и зазор, плотность/скорость, инверсия, чёткая печать,
- *       язык команд, размер чанка и пауза между чанками (диагностика);
+ *       этикетки и зазор, скорость, размер чанка и пауза между чанками
+ *       (диагностика). Критические параметры (язык команд, плотность,
+ *       инверсия, чёткая печать) с v1.0.68 задаются в админке
+ *       (admin-params.ts, ?api=params);
  *    4. журнал (logs) для «Диагностики Bluetooth»: подключение, профиль,
  *       объём отправки; sendRaw() и enumerateServices() — для raw-консоли.
  *  Ошибки бросаются как Error с ГОТОВЫМ переводом (t()) — вкладки просто
@@ -40,6 +42,7 @@ import {
   type BleProfileInfo,
   type DiscoveredService,
 } from "./ble-transport";
+import { useAdminPrinterParams } from "@/lib/printer/admin-params";
 import { encodeEscposRaster } from "@/lib/printer/usb/escpos";
 import {
   isBinaryRgba,
@@ -82,16 +85,15 @@ export const HPRT_DPI = 203;
 /* --------------------------- localStorage ------------------------------ */
 
 const MEDIA_KEY = "mxw01-hprt-media";
-const PROTOCOL_KEY = "mxw01-hprt-protocol";
 const LABEL_W_KEY = "mxw01-hprt-label-w";
 const LABEL_H_KEY = "mxw01-hprt-label-h";
 const GAP_KEY = "mxw01-hprt-gap";
-const DENSITY_KEY = "mxw01-hprt-density";
 const SPEED_KEY = "mxw01-hprt-speed";
-const INVERT_KEY = "mxw01-hprt-invert";
-const HQ_KEY = "mxw01-hprt-hq";
 const CHUNK_KEY = "mxw01-hprt-chunk";
 const DELAY_KEY = "mxw01-hprt-delay";
+/* - v1.0.68: mxw01-hprt-protocol/density/invert/hq переехали в админку
+   (admin-params.ts, ?api=params) — localStorage этих параметров больше
+   не читается и не пишется - */
 
 function readLsNumber(key: string, fallback: number): number {
   try {
@@ -104,14 +106,6 @@ function readLsNumber(key: string, fallback: number): number {
     /* нет localStorage — берём значение по умолчанию */
   }
   return fallback;
-}
-
-function readLsFlag(key: string): boolean {
-  try {
-    return window.localStorage.getItem(key) === "1";
-  } catch {
-    return false;
-  }
 }
 
 function writeLs(key: string, value: string): void {
@@ -154,9 +148,10 @@ interface HprtPrinterContextValue {
   printCanvas: (canvas: HTMLCanvasElement, opts?: HprtPrintCanvasOptions) => Promise<void>;
   /** Прогресс отправки последней печати 0…1 */
   progress: number;
-  /* Настройки */
+  /* Настройки: критические (протокол/плотность/инверсия/HQ) приходят из
+   * админки (admin-params.ts) — сеттеров у них больше нет. Носитель,
+   * размеры и зазор — физика конкретного носителя, остаются на месте. */
   protocol: HprtProtocol;
-  setProtocol: (p: HprtProtocol) => void;
   media: HprtMedia;
   setMedia: (m: HprtMedia) => void;
   labelW: number;
@@ -166,13 +161,10 @@ interface HprtPrinterContextValue {
   gapMm: number;
   setGapMm: (n: number) => void;
   density: number;
-  setDensity: (n: number) => void;
   speed: number;
   setSpeed: (n: number) => void;
   invert: boolean;
-  setInvert: (b: boolean) => void;
   hq: boolean;
-  setHq: (b: boolean) => void;
   /** Размер BLE-чанка, байт (диагностика: 20 по умолчанию) */
   chunkSize: number;
   setChunkSize: (n: number) => void;
@@ -208,18 +200,24 @@ export function HprtPrinterProvider({
   const [progress, setProgress] = useState(0);
   // - supported только после mount: SSR-разметка детерминирована (как в
   //   usb-printer-context), иначе гидратация расходится с серверным HTML -
-  const [protocol, setProtocolState] = useState<HprtProtocol>("tspl");
   const [media, setMediaState] = useState<HprtMedia>("continuous");
   const [labelW, setLabelWState] = useState(HPRT_MAX_PRINT_MM);
   const [labelH, setLabelHState] = useState(30);
   const [gapMm, setGapMmState] = useState(2);
-  const [density, setDensityState] = useState(8);
   const [speed, setSpeedState] = useState(4);
-  const [invert, setInvertState] = useState(false);
-  const [hq, setHqState] = useState(false);
   const [chunkSize, setChunkSizeState] = useState(HPRT_CHUNK_DEFAULT);
   const [chunkDelayMs, setChunkDelayMsState] = useState(HPRT_DELAY_DEFAULT);
   const printingRef = useRef(false);
+
+  /* --- v1.0.68: критические параметры HPRT — из админки (авторитетные
+   * значения сервера; сеттеров нет, localStorage этих параметров больше
+   * не читается). Хук подписан на стор: после fetch ?api=params значения
+   * обновятся сами. --- */
+  const adminParams = useAdminPrinterParams();
+  const protocol: HprtProtocol = adminParams.hprtProtocol;
+  const density = Math.min(15, Math.max(0, Math.round(adminParams.hprtDensity)));
+  const invert = adminParams.hprtInvert;
+  const hq = adminParams.hprtHq;
 
   const log = useCallback((line: string) => {
     setLogs((prev) => {
@@ -234,16 +232,10 @@ export function HprtPrinterProvider({
    * navigator.bluetooth) — опрашиваем раз в секунду, как BLE-контекст. */
   useEffect(() => {
     try {
-      const rawP = window.localStorage.getItem(PROTOCOL_KEY);
-      if (rawP === "tspl" || rawP === "escpos") setProtocolState(rawP);
       const rawM = window.localStorage.getItem(MEDIA_KEY);
       if (rawM === "gap" || rawM === "continuous") setMediaState(rawM);
-      setInvertState(readLsFlag(INVERT_KEY));
-      setHqState(readLsFlag(HQ_KEY));
       setChunkSizeState(clampChunk(readLsNumber(CHUNK_KEY, HPRT_CHUNK_DEFAULT)));
       setChunkDelayMsState(clampDelay(readLsNumber(DELAY_KEY, HPRT_DELAY_DEFAULT)));
-      const rawD = readLsNumber(DENSITY_KEY, 8);
-      if (Number.isFinite(rawD)) setDensityState(Math.min(15, Math.max(0, Math.round(rawD))));
       const rawS = readLsNumber(SPEED_KEY, 4);
       if (Number.isFinite(rawS)) setSpeedState(Math.min(6, Math.max(1, Math.round(rawS))));
     } catch {
@@ -503,10 +495,8 @@ export function HprtPrinterProvider({
 
   const clearLogs = useCallback(() => setLogs([]), []);
 
-  const setProtocol = useCallback((p: HprtProtocol) => {
-    setProtocolState(p);
-    writeLs(PROTOCOL_KEY, p);
-  }, []);
+  /* - v1.0.68: setProtocol/setDensity/setInvert/setHq удалены — параметры
+     задаются в админке и приходят через useAdminPrinterParams - */
 
   const setMedia = useCallback((m: HprtMedia) => {
     setMediaState(m);
@@ -534,28 +524,11 @@ export function HprtPrinterProvider({
     writeLs(GAP_KEY, String(c));
   }, []);
 
-  const setDensity = useCallback((n: number) => {
-    if (!Number.isFinite(n)) return;
-    const c = Math.min(15, Math.max(0, Math.round(n)));
-    setDensityState(c);
-    writeLs(DENSITY_KEY, String(c));
-  }, []);
-
   const setSpeed = useCallback((n: number) => {
     if (!Number.isFinite(n)) return;
     const c = Math.min(6, Math.max(1, Math.round(n)));
     setSpeedState(c);
     writeLs(SPEED_KEY, String(c));
-  }, []);
-
-  const setInvert = useCallback((b: boolean) => {
-    setInvertState(b);
-    writeLs(INVERT_KEY, b ? "1" : "0");
-  }, []);
-
-  const setHq = useCallback((b: boolean) => {
-    setHqState(b);
-    writeLs(HQ_KEY, b ? "1" : "0");
   }, []);
 
   const setChunkSize = useCallback((n: number) => {
@@ -586,7 +559,6 @@ export function HprtPrinterProvider({
       printCanvas,
       progress,
       protocol,
-      setProtocol,
       media,
       setMedia,
       labelW,
@@ -596,13 +568,10 @@ export function HprtPrinterProvider({
       gapMm,
       setGapMm,
       density,
-      setDensity,
       speed,
       setSpeed,
       invert,
-      setInvert,
       hq,
-      setHq,
       chunkSize,
       setChunkSize,
       chunkDelayMs,
@@ -623,7 +592,6 @@ export function HprtPrinterProvider({
       printCanvas,
       progress,
       protocol,
-      setProtocol,
       media,
       setMedia,
       labelW,
@@ -633,13 +601,10 @@ export function HprtPrinterProvider({
       gapMm,
       setGapMm,
       density,
-      setDensity,
       speed,
       setSpeed,
       invert,
-      setInvert,
       hq,
-      setHq,
       chunkSize,
       setChunkSize,
       chunkDelayMs,

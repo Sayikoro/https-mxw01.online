@@ -90,8 +90,31 @@ const CAT_AE30_STUB = `
   const writeChar = {
     properties: { write: true, writeWithoutResponse: true, read: false, notify: false, indicate: false },
     uuid: "0000ae01-0000-1000-8000-00805f9b34fb",
-    writeValue: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
-    writeValueWithoutResponse: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
+    /* Реальный «котиковый» отвечает на запрос состояния (51 78 a3 …):
+       детект объединённой кнопки и хвост задания получают кадр "готов".
+       Запись протоколируется как раньше. */
+    writeValue: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
+    writeValueWithoutResponse: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
   };
   const notifyChar = {
     properties: { write: false, writeWithoutResponse: false, read: false, notify: true, indicate: false },
@@ -113,7 +136,9 @@ const CAT_AE30_STUB = `
   };
   const server = {
     connected: true,
-    connect: async () => server,
+    /* Как настоящий GATT: connect() возвращает connected=true (детект
+       объединённой кнопки разрывает свою сессию до передачи устройства) */
+    connect: async () => { server.connected = true; return server; },
     disconnect: () => { server.connected = false; },
     getPrimaryService: async (uuid) => {
       if (num(uuid) === 0xae30) return service;
@@ -124,7 +149,7 @@ const CAT_AE30_STUB = `
   const device = {
     id: "cat-ae30", name: "MX10",
     addEventListener: () => {}, removeEventListener: () => {},
-    gatt: { connected: true, connect: () => Promise.resolve(server), disconnect: () => {} },
+    gatt: { connected: true, connect: () => { server.connected = true; return Promise.resolve(server); }, disconnect: () => {} },
   };
   try {
     Object.defineProperty(navigator, "bluetooth", {
@@ -191,9 +216,12 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
   await page.waitForSelector("header", { timeout: 30000 });
   await dismissPopups(page);
 
-  await page.locator('[data-testid="transport-select"]').click();
-  await page.locator('[data-testid="transport-cat"]').click();
-  await page.locator('[data-testid="cat-connect"]').click();
+  /* v1.0.66: cat слился с Bluetooth — подключаем объединённой кнопкой */
+  await page.waitForFunction(() => {
+    const b = document.querySelector('[data-testid="ble-connect"]');
+    return b && !b.disabled;
+  }, { timeout: 15000 });
+  await page.locator('[data-testid="ble-connect"]').click();
   await page.waitForFunction(
     () => document.querySelectorAll("header span.bg-orange-600").length === 1,
     { timeout: 15000 }
@@ -205,7 +233,8 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
   await page.waitForFunction(
     (tail) => {
       const w = window.__catWritten ? window.__catWritten() : [];
-      if (!w.length) return false;
+      // >2 записей: первые две — зонды детекта (второй равен хвосту задания)
+      if (w.length <= 2) return false;
       const last = w.flat().slice(-9).map((b) => b.toString(16).padStart(2, "0")).join(" ");
       return last === tail;
     },
@@ -220,7 +249,9 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
   });
   ok(stats.maxWrite <= 200, `D: записи ≤ 200 Б (max ${stats.maxWrite})`);
 
-  const flat = await page.evaluate(() => window.__catWritten().flat());
+  // Первые 2 записи — зонды детекта объединённой кнопки (22 21…, 51 78 a3…):
+  // анализируем только собственно задание
+  const flat = await page.evaluate(() => window.__catWritten().slice(2).flat());
   const parsed = parseFrames(flat);
   ok(parsed.ok, `поток разбирается на кадры с CRC (${parsed.ok ? "ok" : "обрыв на " + parsed.at})`);
 

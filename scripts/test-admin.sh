@@ -10,7 +10,8 @@
 #   3. блокировка подбора: 5 неудач → «подождите N мин» (сброс = rm lock.php);
 #   4. хиты: 204 на JSON/мусор/GET, разбор UA, солёный IP (сырого нет в файле),
 #      лимит частоты (≤40 событий/мин на vid), пинг не считается просмотром;
-#   5. API ?api=stats: 403 без входа, валидный JSON с живыми счётчиками;
+#   5. Дашборд: накопительная статистика без real-time (срез на загрузку,
+#      серверная отрисовка KPI/графиков/топов, живой опрос и лента убраны);
 #   6. аудит: события пишутся, пароль в журнал НЕ попадает; соль замаскирована;
 #   7. смена пароля: неверный текущий → отказ, смена → вход только новым;
 #   8. настройки: неизвестный пояс отклонён, retention сохранён, соль меняется;
@@ -71,8 +72,8 @@ wrong=$(curl -s -L -b "$JAR" -c "$JAR" -d "csrf=$csrf" -d "action=login" -d "pas
 check "неверный пароль → ошибка без эха пароля" "$(echo "$wrong" | rg -c 'Неверный пароль' | head -1)"
 check "введённый пароль нигде не отрисовался" "$([ -z "$(echo "$wrong" | rg -c 'WRONG-PASS')" ] && echo 1)"
 dash=$(curl -s -L -b "$JAR" -c "$JAR" -d "csrf=$csrf" -d "action=login" -d "password=adminpass99" "$BASE/admin/")
-check "вход выполнен — дашборд с KPI" "$(echo "$dash" | rg -c 'Сейчас на сайте' | head -1)"
-check "на дашборде есть ?api=stats" "$(echo "$dash" | rg -c 'api=stats' | head -1)"
+check "вход выполнен — дашборд с KPI" "$(echo "$dash" | rg -c 'Просмотры сегодня' | head -1)"
+check "живого опроса нет (нет setInterval и api=stats)" "$([ -z "$(echo "$dash" | rg -c 'setInterval|api=stats')" ] && echo 1)"
 
 echo "== 3. Блокировка подбора =="
 csrf="$(get_csrf "$JAR2")"
@@ -100,23 +101,24 @@ vid_records=$(rg -c 'aabbccdd11223344' "$HITFILE")
 check "лимит частоты: ≤41 запись на vid (получено $vid_records)" "$([ "$vid_records" -le 41 ] && [ "$vid_records" -ge 38 ] && echo 1)"
 curl -s -o /dev/null -H 'Content-Type: text/plain' --data '{"type":"ping","vid":"ffffffffffffffff","p":"/"}' "$BASE/admin/hit.php"
 
-echo "== 5. API живой статистики =="
-api403=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/admin/?api=stats")
-check "без входа API → 403" "$([ "$api403" = "403" ] && echo 1)"
-api=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/?api=stats")
-check "JSON валиден" "$(echo "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['kpi']['vt']>=1 and d['live']>=2; print(1)" 2>/dev/null)"
-check "просмотр посчитан, пинги — нет" "$(echo "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['kpi']['vt']==1 and d['live']==2; print(1)" 2>/dev/null)"
-check "в JSON есть hourly[24], spark[30], daily 30 дней" "$(echo "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d['hourly'])==24 and len(d['spark'])==30 and len(d['daily']['v'])==30; print(1)" 2>/dev/null)"
-check "топ-страница '/' найдена" "$(echo "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); assert any(p=='/' for p,_ in d['tops']['pages']); print(1)" 2>/dev/null)"
-check "источник yandex.ru в топе" "$(echo "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); assert any('yandex.ru' in p for p,_ in d['tops']['refs']); print(1)" 2>/dev/null)"
+echo "== 5. Дашборд: накопительная статистика (срез, без real-time) =="
+dashfull=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/")
+check "строка «Статистика собирается по дням» на месте" "$(echo "$dashfull" | rg -c 'Статистика собирается по дням' | head -1)"
+check "просмотр посчитан, пинги — нет (KPI сегодня = 1)" "$(echo "$dashfull" | rg -c 'Просмотры сегодня</div><div class="v">1</div>' | head -1)"
+check "KPI «Просмотры вчера» на месте" "$(echo "$dashfull" | rg -c 'Просмотры вчера' | head -1)"
+check "графики отрисованы сервером (столбцы)" "$(echo "$dashfull" | rg -c '<rect class="b"' | head -1)"
+check "линия посетителей на графике 30 дней" "$(echo "$dashfull" | rg -c '<polyline points=' | head -1)"
+check "топы отрисованы (строки .trow)" "$(echo "$dashfull" | rg -c 'class="trow"' | head -1)"
+check "«Сейчас на сайте», лента и спарклайн убраны" "$([ -z "$(echo "$dashfull" | rg -c 'Сейчас на сайте|Лента визитов|Хиты в минуту')" ] && echo 1)"
 
 echo "== 6. Аудит и маскирование =="
 check "аудит содержит вход" "$(rg -c '"ev":"login_ok"' "$SITE/admin/data/audit.jsonl")"
 check "аудит содержит неверный вход" "$(rg -c '"ev":"login_fail"' "$SITE/admin/data/audit.jsonl")"
 check "пароль в аудит НЕ попал" "$([ -z "$(rg -c 'adminpass99' "$SITE/admin/data/audit.jsonl")" ] && echo 1)"
-dash2=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/")
+dash2=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/?tab=settings")
 check "соль замаскирована (••••••••)" "$(echo "$dash2" | rg -c '••••••••' | head -1)"
 check "в настройках пароль показан точками" "$(echo "$dash2" | rg -c '•••••••• — хранится только хеш' | head -1)"
+check "на Настройках есть критические параметры печати" "$(echo "$dash2" | rg -c 'Печать — критические параметры' | head -1)"
 SALT1=$(sha256sum "$SITE/admin/data/salt.php" | cut -d' ' -f1)
 
 echo "== 7. Смена пароля =="
@@ -132,7 +134,7 @@ check "старый пароль больше не подходит" "$oldcheck"
 csrf="$(get_csrf "$JAR")"
 curl -s -L -b "$JAR" -c "$JAR" -d "csrf=$csrf" -d "action=login" -d "password=newsecret456" "$BASE/admin/" > /dev/null
 again=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/")
-check "вход новым паролем работает" "$(echo "$again" | rg -c 'Сейчас на сайте' | head -1)"
+check "вход новым паролем работает" "$(echo "$again" | rg -c 'Просмотры сегодня' | head -1)"
 
 echo "== 8. Настройки =="
 badtz=$(post "$JAR" -d "action=save_opts" -d "retention=90" -d "tz=Mars/Olympus")
@@ -144,12 +146,28 @@ post "$JAR" -d "action=regen_salt" > /dev/null
 SALT2=$(sha256sum "$SITE/admin/data/salt.php" | cut -d' ' -f1)
 check "соль перегенерировалась" "$([ "$SALT1" != "$SALT2" ] && echo 1)"
 
+# --- v1.0.68: критические параметры печати (публичный API + сохранение) ---
+echo "== 8b. Критические параметры печати =="
+params=$(curl -s "$BASE/admin/?api=params")
+check "?api=params — публичный JSON с заводскими значениями" "$(echo "$params" | python3 -c "import json,sys; d=json.load(sys.stdin); p=d['printer']; assert d['ok'] is True and p['catSpeed']==45 and p['catEnergy']==24000 and p['catFeed']==100 and p['hprtDensity']==8 and p['hprtProtocol']=='tspl' and p['hprtInvert'] is False and p['hprtHq'] is False and p['usbDpi']==203 and p['usbInvert'] is False; print(1)" 2>/dev/null)"
+savp=$(post "$JAR" -d "action=save_printer" -d "catSpeed=60" -d "catEnergy=12000" -d "catFeed=40" -d "hprtDensity=12" -d "hprtProtocol=escpos" -d "hprtInvert=1" -d "hprtHq=1" -d "usbDpi=600" -d "usbInvert=1")
+check "параметры печати сохранены" "$(echo "$savp" | rg -c 'Параметры печати сохранены' | head -1)"
+check "save_opts НЕ стирает printer (retention сохранён)" "$(post "$JAR" -d "action=save_opts" -d "retention=14" -d "tz=Europe/Moscow" >/dev/null; rg -c "'catSpeed' => 60" "$SITE/admin/data/config.php")"
+params2=$(curl -s "$BASE/admin/?api=params")
+check "?api=params отдаёт сохранённые значения" "$(echo "$params2" | python3 -c "import json,sys; d=json.load(sys.stdin); p=d['printer']; assert p['catSpeed']==60 and p['catEnergy']==12000 and p['hprtDensity']==12 and p['hprtProtocol']=='escpos' and p['hprtInvert'] is True and p['hprtHq'] is True and p['usbDpi']==600 and p['usbInvert'] is True; print(1)" 2>/dev/null)"
+check "кламп: catSpeed=999 → 127, catEnergy=1 → 1000" "$(post "$JAR" -d "action=save_printer" -d "catSpeed=999" -d "catEnergy=1" -d "catFeed=-5" -d "usbDpi=42" >/dev/null; rg -c "'catSpeed' => 127" "$SITE/admin/data/config.php" && rg -c "'catEnergy' => 1000" "$SITE/admin/data/config.php")"
+check "неизвестный usbDpi → 203" "$(rg -c "'usbDpi' => 203" "$SITE/admin/data/config.php")"
+check "аудит содержит save_printer" "$(rg -c '"ev":"save_printer"' "$SITE/admin/data/audit.jsonl")"
+updtab=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/?tab=update")
+check "вкладка «Обновление» с версиями" "$(echo "$updtab" | rg -c 'Обновление с GitHub' | head -1)"
+check "версия сайта v1.0.58 в карточке версий" "$(echo "$updtab" | rg -c 'version.json' | head -1)"
+
 echo "== 9. Очистка данных =="
 clear=$(post "$JAR" -d "action=clear_hits")
 check "очистка выполнена" "$(echo "$clear" | rg -c 'Данные посещений удалены' | head -1)"
 check "файлов хитов больше нет" "$([ -z "$(ls "$SITE/admin/data/hits/"*.jsonl 2>/dev/null)" ] && echo 1)"
-api2=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/?api=stats")
-check "после очистки vt=0, JSON жив" "$(echo "$api2" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['kpi']['vt']==0; print(1)" 2>/dev/null)"
+dashc=$(curl -s -b "$JAR" -c "$JAR" "$BASE/admin/")
+check "после очистки просмотры сегодня = 0" "$(echo "$dashc" | rg -c 'Просмотры сегодня</div><div class="v">0</div>' | head -1)"
 
 echo "== 10. CSRF =="
 evil=$(curl -s -L -b "$JAR" -c "$JAR" -d "csrf=deadbeef" -d "action=clear_hits" "$BASE/admin/")
@@ -159,8 +177,8 @@ echo "== 11. Выход =="
 csrf="$(get_csrf "$JAR")"
 out=$(curl -s -L -b "$JAR" -c "$JAR" -d "csrf=$csrf" -d "action=logout" "$BASE/admin/")
 check "после выхода снова форма входа" "$(echo "$out" | rg -c 'Пароль админки' | head -1)"
-api3=$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' "$BASE/admin/?api=stats")
-check "после выхода API снова 403" "$([ "$api3" = "403" ] && echo 1)"
+params3=$(curl -s "$BASE/admin/?api=params")
+check "после выхода ?api=params по-прежнему публичный JSON" "$(echo "$params3" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] is True; print(1)" 2>/dev/null)"
 
 kill $SRV 2>/dev/null
 echo

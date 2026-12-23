@@ -44,11 +44,26 @@ define('CONFIG', DATA . '/config.php');
 define('GITCONF', DATA . '/git.php');
 /* База GitHub API; переопределяется только в тестах (MXW01_GH_API). */
 define('GH_API', rtrim((string)(getenv('MXW01_GH_API') ?: 'https://api.github.com'), '/'));
+/* Веб-хостинг GitHub: 302-редирект релиза и raw-ссылки дерева тега.
+   Канал «как в Лакомке»: архив качается из ДЕРЕВА ТЕГА по raw-ссылке —
+   такие запросы не имеют лимитов api.github.com (анонимный лимит API —
+   60 запросов/час на IP, на shared-хостингах он кончается почти всегда).
+   Тестам можно подменить (MXW01_GH_WEB). */
+define('GH_WEB', rtrim((string)(getenv('MXW01_GH_WEB') ?: 'https://github.com'), '/'));
+/* Папка архива в дереве тега и префикс имени: updates/mxw01-update-<версия>.zip */
+define('UPDATES_DIR', 'updates');
+define('ARCHIVE_PREFIX', 'mxw01-update-');
+/* Кеш проверки релиза на диске: 60 с; при недоступности GitHub показывается
+   прошлая проверка с пометкой «устаревшие данные» (не отдаём ложное «нет обновлений»).
+   Файл — PHP, возвращающий массив: при прямом открытии ничего не выводит
+   (тот же паттерн, что у git.php/config.php). */
+define('CACHEF', DATA . '/github-release-cache.php');
+define('CACHE_TTL', 60);
 /* - преднастроенный репозиторий обновлений: настройки панели (update/data/git.php)
    имеют приоритет, но Git-кнопка работает и без ручной настройки - */
 define('DEFAULT_REPO', 'Sayikoro/https-mxw01.online');
 /* - версия самой панели (показывается внизу страницы, чтобы отличать старую панель от новой) - */
-define('PANEL_VERSION', '1.0.65');
+define('PANEL_VERSION', '1.0.69');
 
 /* ------------------------------ помощники ------------------------------ */
 
@@ -112,6 +127,17 @@ function safe_extract(string $zipPath, array &$log, bool $allowUpdater = false):
     if ($zip->open($zipPath) !== true) throw new RuntimeException('Не удалось открыть zip-архив');
     $rootReal = realpath(ROOT);
     if ($rootReal === false) throw new RuntimeException('Корень сайта недоступен');
+    /* - ПОГОЛОЧНАЯ проверка Zip Slip (канал «как в Лакомке»): один плохой
+         путь = отказ ВСЕЙ операции, ничего не распаковывается - */
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $n = str_replace('\\', '/', (string)$zip->getNameIndex($i));
+        if ($n === '') continue;
+        if ($n[0] === '/' || strpos($n, "\0") !== false
+            || preg_match('#(?:^|/)\.\.(?:/|$)#', $n) || preg_match('#^[A-Za-z]:#', $n)) {
+            $zip->close();
+            throw new RuntimeException('Архив содержит небезопасный путь (Zip Slip): ' . $n);
+        }
+    }
     $count = 0;
     for ($i = 0; $i < $zip->numFiles; $i++) {
         $name = $zip->getNameIndex($i);
@@ -331,6 +357,273 @@ function pick_kit_asset(array $release): ?array {
     return $zips[0] ?? null;
 }
 
+/* ------------- канал обновлений «как в Лакомке» (v1.0.69) ------------- */
+
+/** Имя архива обновления в дереве тега: mxw01-update-<версия>.zip */
+function update_archive_name(string $ver): string {
+    return ARCHIVE_PREFIX . preg_replace('/[^A-Za-z0-9._\-]/', '', $ver) . '.zip';
+}
+
+/** Raw-ссылка архива в дереве тега (без лимитов api.github.com) */
+function gh_raw_url(string $repo, string $tag, string $ver): string {
+    return GH_WEB . '/' . $repo . '/raw/' . $tag . '/' . UPDATES_DIR . '/' . update_archive_name($ver);
+}
+
+/**
+ * HEAD-запрос (размер и существование архива): cURL, а без него —
+ * stream-контекст с методом HEAD. Возвращает [код, размер].
+ */
+function gh_head(string $url, ?string $token, int $timeout = 20): array {
+    $headers = ['User-Agent: MXW01-updater/1.0'];
+    if ($token !== null && $token !== '') $headers[] = 'Authorization: Bearer ' . $token;
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        $opts = [
+            CURLOPT_HTTPHEADER => $headers, CURLOPT_NOBODY => true,
+            CURLOPT_FOLLOWLOCATION => true, CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => $timeout,
+        ];
+        if ($token !== null && $token !== '') $opts[CURLOPT_USERPWD] = 'x-access-token:' . $token;
+        curl_setopt_array($ch, $opts);
+        curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $size = (int)curl_getinfo($ch, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T);
+        curl_close($ch);
+        return [$code, $size > 0 ? $size : 0];
+    }
+    if (ini_get('allow_url_fopen')) {
+        $ctx = stream_context_create(['http' => [
+            'method' => 'HEAD', 'header' => implode("\r\n", $headers),
+            'timeout' => $timeout, 'ignore_errors' => true, 'follow_location' => 1,
+        ]]);
+        @file_get_contents($url, false, $ctx);
+        $code = 0; $size = 0;
+        foreach (($http_response_header ?? []) as $hl) {
+            if (preg_match('#^HTTP/\S+\s+(\d{3})#', (string)$hl, $m)) $code = (int)$m[1];
+            if (preg_match('#^Content-Length:\s*(\d+)#i', (string)$hl, $m)) $size = (int)$m[1];
+        }
+        return [$code, $size];
+    }
+    throw new RuntimeException('На хостинге нет cURL и выключен allow_url_fopen — внешние запросы недоступны');
+}
+
+/**
+ * Последний релиз БЕЗ api.github.com: 302-редирект
+ * github.com/<repo>/releases/latest → тег в Location → размер — HEAD
+ * raw-ссылки дерева тега. Работает при исчерпанном анонимном лимите API.
+ */
+function gh_latest_via_redirect(string $repo, ?string $token): array {
+    $url = GH_WEB . '/' . $repo . '/releases/latest';
+    $loc = '';
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_HTTPHEADER => ['User-Agent: MXW01-updater/1.0'],
+            CURLOPT_NOBODY => true, CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 20,
+        ]);
+        curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $loc = (string)curl_getinfo($ch, CURLINFO_REDIRECT_URL);
+        curl_close($ch);
+        if (!in_array($code, [301, 302, 303, 307], true)) {
+            throw new RuntimeException('GitHub (web) вернул код ' . $code . ' вместо 302-редиректа');
+        }
+    } elseif (ini_get('allow_url_fopen')) {
+        $ctx = stream_context_create(['http' => [
+            'method' => 'HEAD', 'header' => "User-Agent: MXW01-updater/1.0\r\n",
+            'timeout' => 20, 'ignore_errors' => true, 'follow_location' => 0,
+        ]]);
+        @file_get_contents($url, false, $ctx);
+        foreach (($http_response_header ?? []) as $hl) {
+            if (preg_match('#^Location:\s*(\S+)#i', (string)$hl, $m)) $loc = (string)$m[1];
+        }
+        if ($loc === '') throw new RuntimeException('GitHub (web) не отдал 302-редирект на последний релиз');
+    } else {
+        throw new RuntimeException('На хостинге нет cURL и выключен allow_url_fopen — внешние запросы недоступны');
+    }
+    if (!preg_match('#/releases/tag/(v?[0-9][A-Za-z0-9._\-]*)/?$#', $loc, $m)) {
+        throw new RuntimeException('Не удалось определить тег последнего релиза по редиректу');
+    }
+    $tag = (string)$m[1];
+    $ver = ltrim($tag, "vV \t\n\r\0\x0B");
+    if ($ver === '') throw new RuntimeException('Пустой тег релиза');
+    [$code, $size] = gh_head(gh_raw_url($repo, $tag, $ver), $token);
+    if ($code !== 200) {
+        throw new RuntimeException('Архива ' . update_archive_name($ver) . ' нет в дереве тега ' . $tag . ' (код ' . $code . ')');
+    }
+    return ['ok' => true, 'tag' => $tag, 'version' => $ver, 'title' => '',
+            'name' => update_archive_name($ver), 'size' => $size, 'date' => '',
+            'url' => '', 'download' => 'raw'];
+}
+
+/** Кеш проверки релиза на диске (живёт между визитами — нужен для stale) */
+function gh_cache_read(): ?array {
+    if (!file_exists(CACHEF)) return null;
+    $c = @include CACHEF;
+    return (is_array($c) && isset($c['t'], $c['d']) && is_array($c['d'])) ? $c : null;
+}
+
+function gh_cache_write(array $info): void {
+    $php = "<?php\n/* - кеш проверки релиза GitHub (создано автоматически; прямое открытие ничего не выводит) - */\n"
+        . "return array('t' => " . time() . ", 'd' => json_decode('" . addslashes(json_encode($info, JSON_UNESCAPED_UNICODE)) . "', true));\n";
+    @file_put_contents(CACHEF, $php, LOCK_EX);
+}
+
+/**
+ * Проверка последнего релиза, канал «как в Лакомке»:
+ *   1) api.github.com releases/latest — архив ищется в дереве тега (HEAD
+ *      raw-ссылки); если в дереве его нет (старый релиз) — ассет релиза;
+ *   2) фолбэк без API: 302-редирект github.com/<repo>/releases/latest → тег →
+ *      HEAD raw-ссылки (лимитов нет);
+ *   3) GitHub недоступен → прошлая проверка из кеша с пометкой stale
+ *      (сайт не показывает ложное «нет обновлений»).
+ * Кеш на диске CACHE_TTL секунд; свежая проверка — $fresh.
+ */
+function gh_check_update(string $repo, ?string $token, bool $fresh = false): array {
+    $cached = gh_cache_read();
+    if (!$fresh && is_array($cached) && (time() - (int)$cached['t']) < CACHE_TTL) {
+        $d = $cached['d'];
+        $d['stale'] = false; $d['cached'] = true;
+        return $d;
+    }
+    $err = '';
+    try {
+        $rel = gh_json('/repos/' . $repo . '/releases/latest', $token);
+        $tag = (string)($rel['tag_name'] ?? '');
+        $ver = ltrim($tag, "vV \t\n\r\0\x0B");
+        if ($ver === '') throw new RuntimeException('У релиза пустой тег');
+        $asset = pick_kit_asset($rel);
+        /* Основной канал — архив в дереве тега; ассет — резервный (старые релизы) */
+        $rawOk = false; $hsize = 0;
+        try {
+            [$hcode, $hsize] = gh_head(gh_raw_url($repo, $tag, $ver), $token);
+            $rawOk = ($hcode === 200);
+        } catch (Throwable $ex) {
+            $err = $ex->getMessage();
+        }
+        if (!$rawOk && $asset === null) {
+            throw new RuntimeException('В релизе нет ни архива в дереве тега, ни zip-ассета');
+        }
+        $info = [
+            'ok' => true, 'repo' => $repo, 'tag' => $tag, 'version' => $ver,
+            'title' => (string)($rel['name'] ?? ''),
+            'name' => $rawOk ? update_archive_name($ver) : (string)($asset['name'] ?? ''),
+            'size' => $rawOk ? $hsize : (int)($asset['size'] ?? 0),
+            'date' => substr((string)($rel['published_at'] ?? ''), 0, 10),
+            'url' => (string)($asset['url'] ?? ''),
+            'download' => $rawOk ? 'raw' : ($asset !== null ? 'asset' : ''),
+            'stale' => false, 'cached' => false,
+        ];
+        gh_cache_write($info);
+        return $info;
+    } catch (Throwable $apiEx) {
+        $err = $apiEx->getMessage();
+    }
+    /* Фолбэк без API: 302-редирект + HEAD raw-ссылки */
+    try {
+        $info = gh_latest_via_redirect($repo, $token);
+        $info['repo'] = $repo;
+        $info['stale'] = false; $info['cached'] = false;
+        gh_cache_write($info);
+        return $info;
+    } catch (Throwable $webEx) {
+        $err = ($err !== '' ? $err . '; ' : '') . $webEx->getMessage();
+    }
+    /* GitHub недоступен: прошлая проверка с пометкой «устаревшие данные» */
+    if (is_array($cached)) {
+        $d = $cached['d'];
+        $d['stale'] = true; $d['cached'] = true;
+        $d['last_error'] = $err;
+        return $d;
+    }
+    throw new RuntimeException($err !== '' ? $err : 'GitHub недоступен');
+}
+
+/** GET в файл (cURL → true/false; без cURL — через gh_http в память) */
+function gh_fetch_to(string $url, ?string $token, string $dest): bool {
+    if (function_exists('curl_init')) {
+        $fh = fopen($dest, 'wb');
+        if (!$fh) throw new RuntimeException('Не удалось создать файл для скачивания');
+        $ch = curl_init($url);
+        $opts = [
+            CURLOPT_HTTPHEADER => ['User-Agent: MXW01-updater/1.0', 'Accept: application/octet-stream'],
+            CURLOPT_FILE => $fh, CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_TIMEOUT => 600,
+        ];
+        if ($token !== null && $token !== '') $opts[CURLOPT_USERPWD] = 'x-access-token:' . $token;
+        curl_setopt_array($ch, $opts);
+        $ok = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        curl_close($ch);
+        fclose($fh);
+        if ($ok === false || $code >= 400) { @unlink($dest); return false; }
+        return true;
+    }
+    try {
+        [$body, $code] = gh_http($url, $token, 'application/octet-stream', 600);
+    } catch (Throwable $ex) {
+        return false;
+    }
+    if ($code >= 400 || $body === '') return false;
+    if (file_put_contents($dest, $body) === false) throw new RuntimeException('Не удалось сохранить скачанный архив');
+    return true;
+}
+
+/**
+ * Скачивание архива обновления (канал «как в Лакомке»):
+ *   1) raw-ссылка дерева тега github.com/<repo>/raw/<tag>/updates/<имя>;
+ *   2) фолбэк — ассет релиза (старые публикации);
+ *   3) фолбэк — tar.gz всего тега → PharData → updates/<имя>.
+ * Приватному репозиторию нужен токен (basic-аутентификация raw-хоста).
+ */
+function gh_download_update(array $rel, ?string $token, string $dest): void {
+    $name = (string)($rel['name'] ?? '');
+    $repo = (string)($rel['repo'] ?? '');
+    $tag = (string)($rel['tag'] ?? '');
+    if ($name === '' || !preg_match('/^' . preg_quote(ARCHIVE_PREFIX, '/') . '[A-Za-z0-9._\-]+\.zip$/', $name)
+        || !preg_match('#^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$#', $repo)
+        || !preg_match('/^v?[A-Za-z0-9._\-]+$/', $tag)) {
+        throw new RuntimeException('Некорректные параметры архива обновления');
+    }
+    if (gh_fetch_to(gh_raw_url($repo, $tag, ltrim($tag, "vV \t\n\r\0\x0B")), $token, $dest)) return;
+    if (!empty($rel['url']) && gh_fetch_to((string)$rel['url'], $token, $dest)) return;
+    /* Фолбэк: tar.gz всего тега */
+    $tgz = $dest . '.tgz';
+    if (gh_fetch_to(GH_WEB . '/' . $repo . '/archive/refs/tags/' . $tag . '.tar.gz', $token, $tgz)) {
+        try {
+            if (!class_exists('PharData')) throw new RuntimeException('на хостинге нет PharData');
+            $phar = new PharData($tgz);
+            $inner = UPDATES_DIR . '/' . $name;
+            if (!isset($phar[$inner])) throw new RuntimeException('в tar.gz нет ' . $inner);
+            if (file_put_contents($dest, (string)$phar[$inner]) === false) {
+                throw new RuntimeException('не удалось сохранить ' . $name);
+            }
+            @unlink($tgz);
+            return;
+        } catch (Throwable $ex) {
+            @unlink($tgz);
+            throw new RuntimeException('Не удалось извлечь архив из tar.gz тега: ' . $ex->getMessage());
+        }
+    }
+    @unlink($tgz);
+    throw new RuntimeException('Ни raw-ссылка, ни ассет, ни tar.gz тега недоступны');
+}
+
+/** Манифест канала обновлений из архива; [] — нет или битый */
+function update_manifest(string $zipPath): array {
+    $zip = new ZipArchive();
+    if ($zip->open($zipPath, ZipArchive::RDONLY) !== true) throw new RuntimeException('Это не zip-архив');
+    try {
+        $idx = $zip->locateName('update-manifest.json', ZipArchive::FL_NODIR);
+        if ($idx === false) return [];
+        $j = json_decode((string)$zip->getFromIndex($idx), true);
+        return is_array($j) ? $j : [];
+    } finally {
+        $zip->close();
+    }
+}
+
 /* --------------------------- обработка действий --------------------------- */
 
 ensure_data_dirs();
@@ -348,7 +641,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST) && empty($_FILES)) {
 }
 
 /* - JSON API авто-проверки релиза (?api=release): только для вошедших;
-   JS панели дёргает его при открытии и показывает кнопку «Обновить до v…» - */
+   JS панели дёргает его при открытии, показывает последний релиз и кнопку
+   «Установить обновление» (только когда релиз новее установленного).
+   v1.0.69: канал «как в Лакомке» — gh_check_update (API → 302-редирект →
+   stale-кеш), кеш на диске 60 с; ?refresh=1 игнорирует кеш - */
 if (isset($_GET['api']) && $_GET['api'] === 'release') {
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
@@ -365,33 +661,50 @@ if (isset($_GET['api']) && $_GET['api'] === 'release') {
     try {
         $conf = load_git_conf();
         $repo = active_repo($conf);
-        $cached = $_SESSION['gitapi'] ?? null;
-        /* - кеш на 5 минут, чтобы не долбить api.github.com при каждом открытии;
-           ?refresh=1 игнорирует кеш - */
-        $fresh = !isset($_GET['refresh']) && is_array($cached)
-            && (time() - (int)($cached['t'] ?? 0)) < 300;
-        if (!$fresh) {
-            $rel = gh_json('/repos/' . $repo . '/releases/latest', $conf['token'] !== '' ? $conf['token'] : null);
-            $ver = ltrim((string)($rel['tag_name'] ?? ''), "vV \t\n\r\0\x0B");
-            $asset = pick_kit_asset($rel);
-            $cached = ['t' => time(), 'd' => [
-                'ok' => ($ver !== '' && $asset !== null),
-                'version' => $ver,
-                'name' => (string)($asset['name'] ?? ''),
-                'size' => (int)($asset['size'] ?? 0),
-                'date' => substr((string)($rel['published_at'] ?? ''), 0, 10),
-            ]];
-            $_SESSION['gitapi'] = $cached;
-        }
-        $d = $cached['d'];
+        $info = gh_check_update($repo, $conf['token'] !== '' ? $conf['token'] : null, isset($_GET['refresh']));
+        $d = [
+            'ok' => (bool)($info['ok'] ?? false),
+            'version' => (string)($info['version'] ?? ''),
+            'name' => (string)($info['name'] ?? ''),
+            'size' => (int)($info['size'] ?? 0),
+            'date' => (string)($info['date'] ?? ''),
+            'download' => (string)($info['download'] ?? ''),
+            'stale' => !empty($info['stale']),
+        ];
         $d['repo'] = $repo;
         $d['current'] = current_version();
-        $d['available'] = $d['ok'] && $d['current'] !== '' && version_compare($d['version'], $d['current'], '>');
+        /* - обновление доступно, если релиз строго новее (при отсутствии
+           version.json считаем обновление доступным — сравнить не с чем) - */
+        $d['available'] = $d['ok'] && ($d['current'] === '' || version_compare($d['version'], $d['current'], '>'));
         echo json_encode($d);
     } catch (Throwable $ex) {
         http_response_code(502);
         echo json_encode(['error' => $ex->getMessage()]);
     }
+    exit;
+}
+
+/* - Скачивание резервной копии (?api=backup&name=…): потоковое, как снапшоты
+   в эталонной системе; только для вошедших, имя строго по маске - */
+if (isset($_GET['api']) && $_GET['api'] === 'backup') {
+    if (!is_authed()) {
+        http_response_code(403);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['error' => 'требуется вход в панель']);
+        exit;
+    }
+    $name = basename((string)($_GET['name'] ?? ''));
+    if (!preg_match('/^backup-[A-Za-z0-9.\-]+\.zip$/', $name) || !file_exists(BACKUPS . '/' . $name)) {
+        http_response_code(404);
+        header('Content-Type: application/json; charset=utf-8');
+        echo json_encode(['error' => 'резервная копия не найдена']);
+        exit;
+    }
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="' . $name . '"');
+    header('Content-Length: ' . (string)filesize(BACKUPS . '/' . $name));
+    header('X-Content-Type-Options: nosniff');
+    readfile(BACKUPS . '/' . $name);
     exit;
 }
 
@@ -523,49 +836,54 @@ if (is_authed() && $hasZip) {
                 redirect('./');
             }
             case 'git_check': {
+                /* - v1.0.69: канал «как в Лакомке» — gh_check_update
+                   (API → 302-редирект → stale-кеш, архив в дереве тега) - */
                 $conf = load_git_conf();
                 $repo = active_repo($conf); /* - без настроек используется преднастроенный репозиторий - */
                 if (!preg_match('#^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$#', $repo)) {
                     throw new RuntimeException('Имя репозитория ожидается в виде owner/repo');
                 }
-                $rel = gh_json('/repos/' . $repo . '/releases/latest', $conf['token'] !== '' ? $conf['token'] : null);
-                $tag = (string)($rel['tag_name'] ?? '');
-                $ver = ltrim($tag, "vV \t\n\r\0\x0B");
-                $asset = pick_kit_asset($rel);
-                if ($ver === '' || $asset === null) {
-                    throw new RuntimeException('В последнем релизе нет zip-кита — соберите релиз с mxw01-deploy-kit.zip');
-                }
+                $info = gh_check_update($repo, $conf['token'] !== '' ? $conf['token'] : null, isset($_GET['fresh']));
                 $_SESSION['gitrel'] = [
                     'repo' => $repo,
-                    'tag' => $tag,
-                    'version' => $ver,
-                    'name' => (string)$asset['name'],
-                    'size' => (int)($asset['size'] ?? 0),
-                    'date' => substr((string)($rel['published_at'] ?? ''), 0, 10),
-                    'url' => (string)$asset['url'],
+                    'tag' => (string)$info['tag'],
+                    'version' => (string)$info['version'],
+                    'title' => (string)($info['title'] ?? ''),
+                    'name' => (string)$info['name'],
+                    'size' => (int)($info['size'] ?? 0),
+                    'date' => (string)($info['date'] ?? ''),
+                    'url' => (string)($info['url'] ?? ''),
+                    'download' => (string)($info['download'] ?? ''),
+                    'stale' => !empty($info['stale']),
                 ];
                 $curVer = current_version();
-                if ($curVer !== '' && version_compare($ver, $curVer, '>')) {
-                    flash('ok', 'Доступна новая версия ' . $ver . ' (установлена ' . $curVer . ') — скачайте и установите');
-                } elseif ($curVer !== '' && version_compare($ver, $curVer, '=')) {
-                    flash('ok', 'На GitHub последняя версия совпадает с установленной (' . $curVer . ')');
+                $staleNote = !empty($info['stale']) ? ' (данные прошлой проверки — GitHub недоступен)' : '';
+                if ($curVer !== '' && version_compare((string)$info['version'], $curVer, '>')) {
+                    flash('ok', 'Доступна новая версия ' . $info['version'] . ' (установлена ' . $curVer . ') — нажмите «Установить обновление»' . $staleNote);
+                } elseif ($curVer !== '' && version_compare((string)$info['version'], $curVer, '=')) {
+                    flash('ok', 'На GitHub последняя версия совпадает с установленной (' . $curVer . ')' . $staleNote);
                 } else {
-                    flash('ok', 'На GitHub ' . $ver . ', установленная ' . ($curVer !== '' ? $curVer : '—') . ' — кит можно скачать, но это откат');
+                    flash('ok', 'На GitHub ' . $info['version'] . ', установленная ' . ($curVer !== '' ? $curVer : '—') . ' — кит можно скачать, но это откат');
                 }
                 redirect('./');
             }
             case 'git_fetch': {
                 $rel = $_SESSION['gitrel'] ?? null;
-                if (!is_array($rel) || empty($rel['url'])) throw new RuntimeException('Сначала проверьте релиз — кнопка «Проверить релизы»');
+                if (!is_array($rel) || empty($rel['version'])) throw new RuntimeException('Сначала проверьте релиз — кнопка «Проверить обновление GIT»');
                 $conf = load_git_conf();
                 $dest = DATA . '/gh-' . bin2hex(random_bytes(6)) . '.zip';
-                gh_download((string)$rel['url'], $conf['token'] !== '' ? $conf['token'] : null, $dest);
+                gh_download_update($rel, $conf['token'] !== '' ? $conf['token'] : null, $dest);
                 try {
                     $meta = kit_meta($dest);
                     if ($meta['version'] === '') throw new RuntimeException('в архиве нет version.json');
+                    /* - манифест канала должен совпадать с релизом (как в Лакомке) - */
+                    $mf = update_manifest($dest);
+                    if (!isset($mf['version']) || (string)$mf['version'] !== (string)$rel['version']) {
+                        throw new RuntimeException('манифест архива (' . (string)($mf['version'] ?? '—') . ') не совпадает с релизом ' . (string)$rel['version']);
+                    }
                 } catch (Throwable $ex) {
                     @unlink($dest);
-                    throw new RuntimeException('Скачанное — не деплой-кит: ' . $ex->getMessage());
+                    throw new RuntimeException('Скачанное — не кит обновления: ' . $ex->getMessage());
                 }
                 $_SESSION['upload'] = [
                     'file' => basename($dest),
@@ -573,36 +891,46 @@ if (is_authed() && $hasZip) {
                     'files' => $meta['files'],
                     'size' => (int)filesize($dest),
                 ];
-                flash('ok', 'Кит ' . $meta['version'] . ' скачан с GitHub (' . $rel['repo'] . ') — проверьте данные и подтвердите установку');
+                $chText = (string)($rel['download'] ?? '') === 'raw' ? 'архив из дерева тега' : 'ассет релиза';
+                flash('ok', 'Кит ' . $meta['version'] . ' скачан (' . $chText . ') — проверьте данные и подтвердите установку');
                 redirect('./');
             }
             case 'git_install': {
-                /* - ОДНА кнопка: проверка релиза → скачивание кита → резервная копия →
-                   установка. Git-кит — это наш собственный релиз, поэтому он
-                   обновляет и саму панель /update (старая уходит в резервную копию). - */
+                /* - ОДНА кнопка: проверка релиза → скачивание архива из дерева тега
+                   (фолбэки: ассет → tar.gz тега) → манифест → резервная копия →
+                   установка. Кит — наш собственный релиз, поэтому обновляется
+                   и сама панель /update (старая уходит в резервную копию). - */
                 $conf = load_git_conf();
                 $repo = active_repo($conf);
-                $rel = gh_json('/repos/' . $repo . '/releases/latest', $conf['token'] !== '' ? $conf['token'] : null);
-                $ver = ltrim((string)($rel['tag_name'] ?? ''), "vV \t\n\r\0\x0B");
-                $asset = pick_kit_asset($rel);
-                if ($ver === '' || $asset === null) {
-                    throw new RuntimeException('В последнем релизе нет zip-кита — соберите релиз с mxw01-deploy-kit.zip');
+                if (!preg_match('#^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$#', $repo)) {
+                    throw new RuntimeException('Имя репозитория ожидается в виде owner/repo');
                 }
+                $info = gh_check_update($repo, $conf['token'] !== '' ? $conf['token'] : null, true);
+                if (empty($info['ok'])) throw new RuntimeException('GitHub не отдал валидный релиз');
+                $rel = [
+                    'repo' => $repo, 'tag' => (string)$info['tag'], 'version' => (string)$info['version'],
+                    'name' => (string)$info['name'], 'url' => (string)($info['url'] ?? ''),
+                    'download' => (string)($info['download'] ?? ''),
+                ];
                 $dest = DATA . '/gh-' . bin2hex(random_bytes(6)) . '.zip';
-                gh_download((string)$asset['url'], $conf['token'] !== '' ? $conf['token'] : null, $dest);
+                gh_download_update($rel, $conf['token'] !== '' ? $conf['token'] : null, $dest);
                 try {
                     $meta = kit_meta($dest);
                     if ($meta['version'] === '') throw new RuntimeException('в архиве нет version.json');
+                    $mf = update_manifest($dest);
+                    if (!isset($mf['version']) || (string)$mf['version'] !== $rel['version']) {
+                        throw new RuntimeException('манифест архива (' . (string)($mf['version'] ?? '—') . ') не совпадает с релизом ' . $rel['version']);
+                    }
                 } catch (Throwable $ex) {
                     @unlink($dest);
-                    throw new RuntimeException('Скачанное — не деплой-кит: ' . $ex->getMessage());
+                    throw new RuntimeException('Скачанное — не кит обновления: ' . $ex->getMessage());
                 }
                 $curVer = current_version();
                 $log = [];
                 $backup = make_backup($curVer, true);
                 $count = safe_extract($dest, $log, true);
                 @unlink($dest);
-                unset($_SESSION['upload'], $_SESSION['gitrel'], $_SESSION['gitapi']);
+                unset($_SESSION['upload'], $_SESSION['gitrel']);
                 $newVer = current_version();
                 flash('ok', 'Обновлено с GitHub (' . $repo . '): файлов ' . $count
                     . '. Версия: ' . ($curVer !== '' ? $curVer : '—') . ' → ' . ($newVer !== '' ? $newVer : '—')
@@ -759,36 +1087,47 @@ $ghTransportOk = function_exists('curl_init') || (bool)ini_get('allow_url_fopen'
         <p class="muted">Хостинг не умеет внешние HTTP-запросы (нет cURL, allow_url_fopen выключен) — Git-обновления недоступны, обновляйте кит вручную.</p>
       <?php else: ?>
         <?php if (is_array($gitRel)): ?>
+          <?php $gitRelVer = (string)($gitRel['version'] ?? '');
+                $gitNewer = $curVer === '' || ($gitRelVer !== '' && version_compare($gitRelVer, $curVer, '>')); ?>
           <table>
-            <tr><th>Релиз на GitHub</th><td><b>v<?= h((string)($gitRel['version'] ?? '?')) ?></b> · <?= h((string)($gitRel['name'] ?? '')) ?></td></tr>
-            <tr><th>Репозиторий</th><td><code><?= h((string)($gitRel['repo'] ?? '')) ?></code> · от <?= h((string)($gitRel['date'] ?? '?')) ?> · <?= h(human_size((int)($gitRel['size'] ?? 0))) ?></td></tr>
+            <tr><th>Последний релиз на GitHub</th><td><b>v<?= h($gitRelVer !== '' ? $gitRelVer : '?') ?></b><?= (string)($gitRel['title'] ?? '') !== '' ? ' · ' . h((string)$gitRel['title']) : '' ?></td></tr>
+            <tr><th>Архив обновления</th><td><?= h((string)($gitRel['name'] ?? '')) ?> · <?= h((string)($gitRel['date'] ?? '') !== '' ? $gitRel['date'] : '—') ?> · <?= h(human_size((int)($gitRel['size'] ?? 0))) ?></td></tr>
+            <tr><th>Канал</th><td><?= (string)($gitRel['download'] ?? '') === 'raw' ? 'архив в дереве тега — raw-ссылка, без лимитов API' : 'ассет релиза (резервный канал)' ?><?= !empty($gitRel['stale']) ? ' · <b>устаревшие данные</b>' : '' ?></td></tr>
+            <tr><th>Установлена</th><td><?= $curVer !== '' ? 'v' . h($curVer) : 'неизвестно (нет version.json)' ?></td></tr>
+            <tr><th>Репозиторий</th><td><code><?= h((string)($gitRel['repo'] ?? '')) ?></code></td></tr>
           </table>
           <div class="row" style="margin-top:10px">
-            <form method="post" action="./">
-              <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
-              <input type="hidden" name="action" value="git_install">
-              <button type="submit">Обновить до v<?= h((string)($gitRel['version'] ?? '?')) ?></button>
-            </form>
+            <?php if ($gitNewer): ?>
+              <!-- - кнопка установки только когда релиз на GitHub новее установленной версии - -->
+              <form method="post" action="./">
+                <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
+                <input type="hidden" name="action" value="git_install">
+                <button type="submit">Установить обновление</button>
+              </form>
+            <?php endif; ?>
             <form method="post" action="./">
               <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
               <input type="hidden" name="action" value="git_fetch">
               <button class="ghost" type="submit">Только скачать кит</button>
             </form>
           </div>
+          <?php if (!$gitNewer): ?>
+            <p class="muted">Релиз на GitHub не новее установленной версии — обновление не требуется (кит можно скачать для отката).</p>
+          <?php endif; ?>
           <p class="muted">Установка в один клик: кит скачается с GitHub, перед установкой будет создана резервная копия, обновится и сама панель.</p>
         <?php else: ?>
           <p class="muted" id="gh-status">Проверяю обновления на GitHub…</p>
           <form method="post" action="./" id="gh-once" style="display:none;margin-top:8px">
             <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
             <input type="hidden" name="action" value="git_install">
-            <button type="submit">Обновить до v<span id="gh-ver">…</span> с GitHub</button>
+            <button type="submit">Установить обновление</button>
           </form>
         <?php endif; ?>
         <form method="post" action="./" style="margin-top:8px">
           <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
           <input type="hidden" name="action" value="git_check">
           <p class="muted" style="margin-bottom:6px">Репозиторий: <code><?= h(active_repo($gitConf)) ?></code><?= $gitConf['token'] !== '' ? ' · токен сохранён' : '' ?></p>
-          <button class="ghost" type="submit">Проверить релизы</button>
+          <button class="ghost" type="submit">Проверить обновление GIT</button>
         </form>
         <details style="margin-top:10px">
           <summary class="muted" style="cursor:pointer">Настройки репозитория и токена</summary>
@@ -821,6 +1160,7 @@ $ghTransportOk = function_exists('curl_init') || (bool)ini_get('allow_url_fopen'
             <td><?= h(human_size((int)filesize((string)$b))) ?></td>
             <td><?= h(date('d.m.Y H:i', (int)filemtime((string)$b))) ?></td>
             <td class="act">
+              <a class="btn ghost" style="display:inline-block;margin-right:6px" href="?api=backup&amp;name=<?= h($bn) ?>">Скачать</a>
               <form method="post" action="./" style="display:inline">
                 <input type="hidden" name="csrf" value="<?= h(csrf_token()) ?>">
                 <input type="hidden" name="action" value="restore">
@@ -857,8 +1197,9 @@ $ghTransportOk = function_exists('curl_init') || (bool)ini_get('allow_url_fopen'
   <?php if (is_authed() && $hasZip && $ghTransportOk && !is_array($gitRel)): ?>
   <script>
   /* Автопроверка релиза при открытии панели: ?api=release (кеш 5 мин на сервере).
-     Если есть новее — показываем кнопку «Обновить до v…» (обычная POST-форма,
-     работает и без JS через «Проверить релизы»). */
+     Показываем последний релиз; кнопка «Установить обновление» — только если
+     релиз новее установленной версии (обычная POST-форма, работает и без JS
+     через «Проверить обновление GIT»). */
   (function () {
     var st = document.getElementById('gh-status');
     if (!st) return;
@@ -872,18 +1213,21 @@ $ghTransportOk = function_exists('curl_init') || (bool)ini_get('allow_url_fopen'
           return;
         }
         var d = x.d;
+        var staleN = d.stale ? ' (данные прошлой проверки — GitHub недоступен)' : '';
         if (d.available) {
-          st.textContent = 'Доступна новая версия: v' + d.version + ' (установлена v' + d.current + ') — установка в один клик:';
+          st.textContent = 'Последний релиз на GitHub: v' + d.version
+            + (d.current ? ' (установлена v' + d.current + ')' : '')
+            + ' — доступно обновление:' + staleN;
           st.style.color = '#059669';
-          var v = document.getElementById('gh-ver'); if (v) v.textContent = d.version;
           var f = document.getElementById('gh-once'); if (f) f.style.display = '';
         } else if (d.ok) {
-          st.textContent = 'Установлена последняя версия: v' + d.current + ' (= GitHub)';
+          st.textContent = 'Последний релиз на GitHub: v' + d.version
+            + ' (установлена v' + d.current + ') — обновление не требуется' + staleN;
         } else {
           st.textContent = 'В последнем релизе GitHub нет zip-кита';
         }
       })
-      .catch(function () { st.textContent = 'GitHub недоступен — нажмите «Проверить релизы»'; });
+      .catch(function () { st.textContent = 'GitHub недоступен — нажмите «Проверить обновление GIT»'; });
   })();
   </script>
   <?php endif; ?>

@@ -39,6 +39,8 @@ function usbMockInit() {
   window.localStorage.setItem("mxw01-lang", "ru");
   // - v1.0.48: POS скрыт за экспериментальным флагом — тесты USB включают его -
   window.localStorage.setItem("mxw01-pos-beta", "1");
+  // - v1.0.67+: нужен и включённый модуль «POS-USB» (Настройки → Модули) -
+  window.localStorage.setItem("mxw01-modules", JSON.stringify({ "pos-usb": true }));
   const log = [];
   window.__usbLog = log;
   const device = {
@@ -174,8 +176,8 @@ function tailAfterFirstPrint(bytes) {
 async function main() {
   const browser = await chromium.launch();
 
-  /* ------- Кейс 1: дефолт 203 dpi, TSPL 40 мм → 320 точек ------- */
-  console.log("Кейс 1: дефолт 203 dpi — бейдж, диагностика, BITMAP 40 байт");
+  /* ------- Кейс 1: дефолт 203 dpi (из админки), TSPL 40 мм → 320 точек ------- */
+  console.log("Кейс 1: дефолт 203 dpi — без бейджей (v1.0.68: DPI в админке), BITMAP 40 байт");
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await ctx.addInitScript(usbMockInit);
@@ -192,20 +194,20 @@ async function main() {
     await page.locator('[data-testid="usb-label-w"]').fill("40");
     await page.waitForTimeout(250);
 
-    // Настройки: бейдж 203 активен, 300/600 — нет; ключ в localStorage ещё пуст
+    // Настройки: бейджей DPI больше нет (параметр переехал в админку)
     await openSettings(page);
     await page.waitForTimeout(300);
     ok(
-      (await page.locator('[data-testid="usb-dpi-203"]').getAttribute("aria-pressed")) === "true",
-      "бейдж 203 активен по умолчанию"
+      (await page.locator('[data-testid="usb-dpi-203"]').count()) === 0,
+      "бейджа DPI в Настройках больше нет (критический параметр — в админке)"
     );
-    ok(
-      (await page.locator('[data-testid="usb-dpi-300"]').getAttribute("aria-pressed")) === "false",
-      "бейдж 300 неактивен по умолчанию"
-    );
+    const critPos = page.locator('[data-testid="crit-params"]');
+    await critPos.waitFor({ state: "visible", timeout: 5000 });
+    ok(/POS:\s*203\s*dpi/.test((await critPos.innerText()).replace(/\s+/g, " ")),
+      "крит-блок показывает POS 203 dpi (значение из админки)");
     ok(
       (await page.evaluate(() => window.localStorage.getItem("mxw01-usb-dpi"))) === null,
-      "mxw01-usb-dpi ещё не записан (дефолт без записи)"
+      "mxw01-usb-dpi больше не пишется (DPI живёт в админке)"
     );
     const diagDpi = page.locator('[data-testid="diag-usb-dpi"]');
     ok((await diagDpi.innerText()).includes("203"), `в диагностике «203 dpi» (${await diagDpi.innerText()})`);
@@ -220,11 +222,18 @@ async function main() {
     await ctx.close();
   }
 
-  /* ------- Кейс 2: 300 dpi → ≈473 точки, сохранение после reload ------- */
-  console.log("Кейс 2: 300 dpi — BITMAP ≈473 точки, диагностика, персистентность");
+  /* ------- Кейс 2: 300 dpi из админки (кеш mxw01-admin-params) → ≈473 точки ------- */
+  console.log("Кейс 2: 300 dpi из админки — BITMAP ≈473 точки, диагностика, персистентность");
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await ctx.addInitScript(usbMockInit);
+    await ctx.addInitScript(() => {
+      // v1.0.68: DPI задаётся в админке — сеем кеш параметров до загрузки
+      window.localStorage.setItem(
+        "mxw01-admin-params",
+        JSON.stringify({ t: Date.now(), p: { usbDpi: 300 } })
+      );
+    });
     const page = await ctx.newPage();
     const errors = [];
     collectErrors(page, errors);
@@ -238,18 +247,8 @@ async function main() {
 
     await openSettings(page);
     await page.waitForTimeout(300);
-    await page.locator('[data-testid="usb-dpi-300"]').click();
-    await page.waitForTimeout(200);
-    ok(
-      (await page.evaluate(() => window.localStorage.getItem("mxw01-usb-dpi"))) === "300",
-      "выбор 300 dpi записан в mxw01-usb-dpi"
-    );
     const diagDpi = page.locator('[data-testid="diag-usb-dpi"]');
-    ok((await diagDpi.innerText()).includes("300"), `в диагностике «300 dpi» (${await diagDpi.innerText()})`);
-    ok(
-      (await page.getByText(/11\.8 точек\/мм/).count()) > 0,
-      "подпись пересчёта: 11.8 точек/мм"
-    );
+    ok((await diagDpi.innerText()).includes("300"), `в диагностике «300 dpi» (значение из админки) (${await diagDpi.innerText()})`);
     await page.screenshot({ path: path.join(WORK, "v143-dpi-300.png") });
     await page.keyboard.press("Escape");
     await page.waitForTimeout(400);
@@ -263,19 +262,15 @@ async function main() {
     );
     ok(bmp !== null && bmp.widthBytes !== 40, "ширина растра изменилась относительно 203 dpi");
 
-    // Перезагрузка: 300 dpi восстановлен из localStorage (без подключения)
+    // Перезагрузка: 300 dpi восстановлен из кеша админки (без подключения)
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForTimeout(800);
     await dismissBleWarning(page);
     await openSettings(page);
     await page.waitForTimeout(300);
     ok(
-      (await page.locator('[data-testid="usb-dpi-300"]').getAttribute("aria-pressed")) === "true",
-      "после перезагрузки бейдж 300 активен"
-    );
-    ok(
       (await page.locator('[data-testid="diag-usb-dpi"]').innerText()).includes("300"),
-      "в диагностике после reload «300 dpi»"
+      "в диагностике после reload «300 dpi» (кеш переживает перезагрузку)"
     );
     await page.keyboard.press("Escape");
     await page.waitForTimeout(300);
@@ -286,10 +281,16 @@ async function main() {
   }
 
   /* ------- Кейс 3: ESC/POS не зависит от DPI (48 байт/строку) ------- */
-  console.log("Кейс 3: ESC/POS при 300 dpi — GS v 0 по-прежнему 384 точки");
+  console.log("Кейс 3: ESC/POS при 300 dpi (из админки) — GS v 0 по-прежнему 384 точки");
   {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     await ctx.addInitScript(usbMockInit);
+    await ctx.addInitScript(() => {
+      window.localStorage.setItem(
+        "mxw01-admin-params",
+        JSON.stringify({ t: Date.now(), p: { usbDpi: 300 } })
+      );
+    });
     const page = await ctx.newPage();
     const errors = [];
     collectErrors(page, errors);
@@ -297,13 +298,8 @@ async function main() {
     await page.goto(`${BASE}/?nobt=1`, { waitUntil: "domcontentloaded" });
     await dismissBleWarning(page);
     await connectMock(page);
-    // язык escpos (дефолт), бумага 58 мм (384)
-    await openSettings(page);
+    // язык escpos (дефолт), бумага 58 мм (384), DPI 300 — из кеша админки
     await page.waitForTimeout(300);
-    await page.locator('[data-testid="usb-dpi-300"]').click();
-    await page.waitForTimeout(200);
-    await page.keyboard.press("Escape");
-    await page.waitForTimeout(400);
 
     await printFromTextTab(page);
     const flat = await flatLog(page);

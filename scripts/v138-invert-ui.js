@@ -1,8 +1,10 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 /**
- * Playwright v1.0.38 — проверка секции «Печать по USB» в настройках:
- * переключатель «Инверсия цветов канваса» (usb-invert) виден, включается,
- * состояние живёт в localStorage (mxw01-usb-invert) и переживает перезагрузку.
+ * Playwright v1.0.68 — инверсия канваса POS-USB переехала в админку:
+ * в Настройках переключателя usb-invert больше нет, зато блок
+ * «Критические параметры печати» показывает состояние (флаг «· inv»);
+ * состояние приходит из стора admin-params (кеш mxw01-admin-params)
+ * и переживает перезагрузку; старый ключ mxw01-usb-invert не используется.
  * Запуск: NODE_PATH=$(npm root -g) timeout 120 node scripts/v138-invert-ui.js
  */
 const { chromium } = require("playwright");
@@ -38,10 +40,15 @@ function ok(cond, msg) {
     )
       errors.push(m.text());
   });
-  // Тест на RU-текстах (язык в localStorage до загрузки страницы)
+  // Тест на RU-текстах (язык в localStorage до загрузки страницы) +
+  // v1.0.68: usbInvert=1 — сеем кеш параметров админки
   await ctx.addInitScript(() => {
     try {
       window.localStorage.setItem("mxw01-lang", "ru");
+      window.localStorage.setItem(
+        "mxw01-admin-params",
+        JSON.stringify({ t: Date.now(), p: { usbInvert: true } })
+      );
     } catch {
       /* нет localStorage */
     }
@@ -99,42 +106,35 @@ function ok(cond, msg) {
   await page.waitForTimeout(400);
 
   ok(
-    (await page.getByText("Печать по USB", { exact: true }).count()) > 0,
-    "секция «Печать по USB» в настройках"
-  );
-  const sw = page.locator('[data-testid="usb-invert"]');
-  ok((await sw.count()) === 1, "переключатель usb-invert на месте");
-  ok(
-    (await page.getByText("Выключена", { exact: true }).count()) > 0,
-    "статус «Выключена» по умолчанию"
-  );
-
-  await page.screenshot({ path: path.join(WORK, "v138-invert-off.png"), fullPage: false });
-
-  await sw.click();
-  await page.waitForTimeout(300);
-  ok(
-    (await page.evaluate(() => window.localStorage.getItem("mxw01-usb-invert"))) === "1",
-    "localStorage mxw01-usb-invert = 1 после включения"
+    (await page.getByText("Печать по USB", { exact: true }).count()) === 0,
+    "секции «Печать по USB» в настройках больше нет (v1.0.68: параметры в админке)"
   );
   ok(
-    (await page.getByText("Включена — на принтер уходит негатив", { exact: true }).count()) > 0,
-    "статус «Включена — на принтер уходит негатив»"
+    (await page.locator('[data-testid="usb-invert"]').count()) === 0,
+    "переключателя usb-invert больше нет (критический параметр — в админке)"
   );
+  const crit = page.locator('[data-testid="crit-params"]');
+  await crit.waitFor({ state: "visible", timeout: 5000 });
+  ok(/POS:\s*203\s*dpi\s*·\s*inv/.test((await crit.innerText()).replace(/\s+/g, " ")),
+    "крит-блок показывает инверсию: POS 203 dpi · inv (из админки)");
 
-  // Перезагрузка — настройка переживает reload
+  await page.screenshot({ path: path.join(WORK, "v138-invert-on.png"), fullPage: false });
+
+  // Перезагрузка — состояние из кеша админки переживает reload
   await page.reload({ waitUntil: "domcontentloaded" });
   await page.waitForTimeout(800);
   await dismissPopups();
   await openSettings();
   await page.waitForTimeout(400);
   ok(
-    (await page.evaluate(() => window.localStorage.getItem("mxw01-usb-invert"))) === "1",
-    "после перезагрузки инверсия включена (localStorage)"
+    (await page.evaluate(() => window.localStorage.getItem("mxw01-usb-invert"))) === null,
+    "старый ключ mxw01-usb-invert больше не пишется и не читается"
   );
-  ok(await page.locator('[data-testid="usb-invert"]').isVisible(), "переключатель снова виден");
+  ok(/POS:\s*203\s*dpi\s*·\s*inv/.test(
+    (await page.locator('[data-testid="crit-params"]').innerText()).replace(/\s+/g, " ")
+  ), "после перезагрузки инверсия всё ещё включена (кеш админки)");
 
-  await page.screenshot({ path: path.join(WORK, "v138-invert-on.png"), fullPage: false });
+  await page.screenshot({ path: path.join(WORK, "v138-invert-off.png"), fullPage: false });
 
   ok(errors.length === 0, `консоль/страница без ошибок (${errors.length})`);
   if (errors.length) console.error(errors.slice(0, 5));

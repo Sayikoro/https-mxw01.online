@@ -38,7 +38,8 @@ import {
   encodeTsplBitmap,
   encodeTsplGapDetect,
 } from "./tspl";
-import { clampUsbDpi, usbPosHeadDots, USB_DEFAULT_DPI, USB_POS_MAX_PRINT_MM } from "./raster";
+import { clampUsbDpi, usbPosHeadDots, USB_POS_MAX_PRINT_MM } from "./raster";
+import { useAdminPrinterParams } from "@/lib/printer/admin-params";
 import {
   UsbPrinterError,
   WebUsbPosPrinter,
@@ -56,12 +57,13 @@ const LANG_KEY = "mxw01-usb-lang";
 const LABEL_W_KEY = "mxw01-usb-label-w";
 const LABEL_H_KEY = "mxw01-usb-label-h";
 const GAP_KEY = "mxw01-usb-gap";
-const INVERT_KEY = "mxw01-usb-invert";
 const HQ_KEY = "mxw01-usb-hq";
 const SPEED_KEY = "mxw01-usb-speed";
 const DENSITY_KEY = "mxw01-usb-density";
-const DPI_KEY = "mxw01-usb-dpi";
 const MEDIA_KEY = "mxw01-usb-media";
+/* - v1.0.68: mxw01-usb-invert и mxw01-usb-dpi переехали в админку
+   (admin-params.ts, ?api=params) — localStorage этих параметров больше
+   не читается и не пишется - */
 
 /** Транспорт печати: BLE (MXW01) | USB (POS, за флагом) | HPRT (BT-этикетки,
  *  v1.0.55) | cat (MX10 и родственные, v1.0.61) */
@@ -117,9 +119,8 @@ interface UsbPrinterContextValue {
   setLabelH: (n: number) => void;
   gapMm: number;
   setGapMm: (n: number) => void;
-  /** Инверсия цветов канваса перед отправкой (ESC/POS и TSPL) — настройка в «Настройках» */
+  /** Инверсия цветов канваса перед отправкой (ESC/POS и TSPL) — с v1.0.68 задаётся в админке */
   invert: boolean;
-  setInvert: (b: boolean) => void;
   /** Чёткая печать (v1.0.41): усиление контраста до бинаризации — в доке печати */
   hq: boolean;
   setHq: (b: boolean) => void;
@@ -131,9 +132,9 @@ interface UsbPrinterContextValue {
   setDensity: (n: number) => void;
   /** Разрешение печатающей головки, dpi (v1.0.43): 203 — стандарт MXW01/BP21;
    *  влияет на растеризацию TSPL (точек на мм) и на печатную ширину POS —
-   *  54 мм · dpi/25.4 = 432 точки при 203 dpi (v1.0.45); BLE считается по-прежнему */
+   *  54 мм · dpi/25.4 = 432 точки при 203 dpi (v1.0.45); BLE считается по-прежнему.
+   *  С v1.0.68 задаётся в админке (admin-params.ts) — сеттера больше нет */
   dpi: number;
-  setDpi: (n: number) => void;
   /** Тип носителя TSPL (v1.0.46): "gap" — этикетки с зазором (по умолчанию),
    *  "continuous" — непрерывная лента: без поиска зазора (GAP 0), длина
    *  этикетки = содержимому, пустые поля сверху/снизу обрезаются —
@@ -183,17 +184,23 @@ export function UsbPrinterProvider({
   const [labelW, setLabelWState] = useState(40);
   const [labelH, setLabelHState] = useState(30);
   const [gapMm, setGapMmState] = useState(2);
-  const [invert, setInvertState] = useState(false);
   const [hq, setHqState] = useState(false);
   const [speed, setSpeedState] = useState(4);
   const [density, setDensityState] = useState(8);
-  const [dpi, setDpiState] = useState(USB_DEFAULT_DPI);
   const [media, setMediaState] = useState<UsbMedia>("gap");
   const deviceRef = useRef<USBDevice | null>(null);
   deviceRef.current = device;
   // Активная печать: защита от двойного запуска — второй сеанс не сможет
   // занять интерфейс (claimInterface: EBUSY) и напугает пользователя ошибкой
   const printingRef = useRef(false);
+
+  /* --- v1.0.68: критические параметры POS-USB — из админки (авторитетные
+   * значения сервера; сеттеров нет, localStorage этих параметров больше
+   * не читается). Хук подписан на стор: после fetch ?api=params значения
+   * обновятся сами. --- */
+  const adminParams = useAdminPrinterParams();
+  const invert = adminParams.usbInvert;
+  const dpi = clampUsbDpi(adminParams.usbDpi);
 
   // localStorage и поддержка WebUSB — только после монтирования
   useEffect(() => {
@@ -206,9 +213,12 @@ export function UsbPrinterProvider({
       //   не восстанавливается; «hprt» (v1.0.55) — обычный транспорт,
       //   экспериментального флага не требует -
       if (rawT === "usb" && !readPosEnabled()) setTransportState("ble");
+      // - v1.0.66: «cat» слился с Bluetooth — сохранённый «cat» (выбор из
+      //   прошлых версий или детект объединённой кнопки) открывается как
+      //   «ble»: кнопка одна, семейство принтера она определит сама -
+      if (rawT === "cat") setTransportState("ble");
       const rawL = window.localStorage.getItem(LANG_KEY);
       if (rawL === "tspl" || rawL === "escpos") setLangState(rawL);
-      setInvertState(window.localStorage.getItem(INVERT_KEY) === "1");
       setHqState(window.localStorage.getItem(HQ_KEY) === "1");
       try {
         const rawS = window.localStorage.getItem(SPEED_KEY);
@@ -220,11 +230,6 @@ export function UsbPrinterProvider({
         if (rawD !== null) {
           const n = Number(rawD);
           if (Number.isFinite(n)) setDensityState(Math.min(15, Math.max(0, Math.round(n))));
-        }
-        const rawDpi = window.localStorage.getItem(DPI_KEY);
-        if (rawDpi !== null) {
-          const n = Number(rawDpi);
-          if (Number.isFinite(n)) setDpiState(clampUsbDpi(n));
         }
       } catch {
         /* нет localStorage — дефолты 4/8/203 */
@@ -320,15 +325,6 @@ export function UsbPrinterProvider({
     }
   }, []);
 
-  const setInvert = useCallback((b: boolean) => {
-    setInvertState(b);
-    try {
-      window.localStorage.setItem(INVERT_KEY, b ? "1" : "0");
-    } catch {
-      /* не критично */
-    }
-  }, []);
-
   const setHq = useCallback((b: boolean) => {
     setHqState(b);
     try {
@@ -355,17 +351,6 @@ export function UsbPrinterProvider({
     setDensityState(c);
     try {
       window.localStorage.setItem(DENSITY_KEY, String(c));
-    } catch {
-      /* не критично */
-    }
-  }, []);
-
-  const setDpi = useCallback((n: number) => {
-    if (!Number.isFinite(n)) return;
-    const c = clampUsbDpi(n);
-    setDpiState(c);
-    try {
-      window.localStorage.setItem(DPI_KEY, String(c));
     } catch {
       /* не критично */
     }
@@ -645,7 +630,6 @@ export function UsbPrinterProvider({
       gapMm,
       setGapMm,
       invert,
-      setInvert,
       hq,
       setHq,
       speed,
@@ -653,7 +637,6 @@ export function UsbPrinterProvider({
       density,
       setDensity,
       dpi,
-      setDpi,
       media,
       setMedia,
       calibrate,
@@ -683,7 +666,6 @@ export function UsbPrinterProvider({
       gapMm,
       setGapMm,
       invert,
-      setInvert,
       hq,
       setHq,
       speed,
@@ -691,7 +673,6 @@ export function UsbPrinterProvider({
       density,
       setDensity,
       dpi,
-      setDpi,
       media,
       setMedia,
       calibrate,

@@ -37,6 +37,8 @@ function usbMockInit() {
   window.localStorage.setItem("mxw01-lang", "ru");
   // - v1.0.48: POS скрыт за экспериментальным флагом — тесты USB включают его -
   window.localStorage.setItem("mxw01-pos-beta", "1");
+  // - v1.0.67+: нужен и включённый модуль «POS-USB» (Настройки → Модули) -
+  window.localStorage.setItem("mxw01-modules", JSON.stringify({ "pos-usb": true }));
   const log = [];
   window.__usbLog = log;
   const device = {

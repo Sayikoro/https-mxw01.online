@@ -1,11 +1,13 @@
 "use client";
 /**
- * Самоходный счётчик посещений для собственной PHP-админки (/admin/, v1.0.58).
+ * Самоходный счётчик посещений для собственной PHP-админки (/admin/).
  *
- • На первую загрузку страницы и затем раз в минуту, пока вкладка видима,
- *   отправляется компактный JSON-хит на /admin/hit.php (navigator.sendBeacon,
- *   fallback — fetch keepalive). Без cookies, без сторонних сетей: всё пишет
- *   локальный PHP-коллектор в admin/data/hits/*.jsonl.
+ • На каждую загрузку страницы отправляется ОДИН компактный JSON-хит на
+ *   /admin/hit.php (navigator.sendBeacon, fallback — fetch keepalive).
+ *   Без cookies, без сторонних сетей: всё пишет локальный PHP-коллектор
+ *   в admin/data/hits/*.jsonl — статистика собирается по дням и просто копится.
+ • Минутные пинги «реального времени» убраны (v1.0.68): админка показывает
+ *   накопительную статистику, присутствие онлайн не отслеживается.
  • ID посетителя (vid) — случайная строка в localStorage (не персональные
  *   данные); IP на сервере хранится только солёным хешем.
  • file:// (офлайн-копия) и не-HTTP протоколы не отправляют ничего.
@@ -14,8 +16,6 @@
 import React, { useEffect } from "react";
 
 const VID_KEY = "mxw01_vid";
-const PING_INTERVAL_MS = 60_000;
-const MAX_PINGS = 240; /* ≈4 часа присутствия за сессию */
 
 function visitorId(): string {
   try {
@@ -34,12 +34,12 @@ function visitorId(): string {
   }
 }
 
-function sendSelfHit(type: "page" | "ping"): void {
+function sendSelfHit(): void {
   try {
     const proto = window.location.protocol;
     if (proto !== "http:" && proto !== "https:") return; /* офлайн-копия */
     const payload = JSON.stringify({
-      type,
+      type: "page",
       vid: visitorId(),
       p: window.location.pathname.slice(0, 120),
       ref: document.referrer.slice(0, 200),
@@ -67,15 +67,7 @@ function sendSelfHit(type: "page" | "ping"): void {
 
 export function SelfHit() {
   useEffect(() => {
-    sendSelfHit("page");
-    let pings = 0;
-    const iv = window.setInterval(() => {
-      if (document.visibilityState === "visible" && pings < MAX_PINGS) {
-        pings += 1;
-        sendSelfHit("ping");
-      }
-    }, PING_INTERVAL_MS);
-    return () => window.clearInterval(iv);
+    sendSelfHit();
   }, []);
   return null;
 }

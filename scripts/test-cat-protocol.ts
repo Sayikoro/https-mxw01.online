@@ -194,8 +194,9 @@ console.log("buildCatJob");
 /* ------------------- Последовательность кадров (kitty-web) -------------- */
 
 console.log("buildCatFrameSequence (модель kitty-web + разгон сверху)");
-// Дефолты kitty-web: скорость 32, энергия 24000, прогон 100
-ok(CAT_SPEED_DEFAULT === 32, `дефолт скорости kitty-web = 32 (${CAT_SPEED_DEFAULT})`);
+// Дефолты v1.0.66: скорость 45 (thermy-имидж; ОБРАТНАЯ шкала — меньше =
+// медленнее/темнее), энергия 24000, прогон 100
+ok(CAT_SPEED_DEFAULT === 45, `дефолт скорости v1.0.66 = 45 (${CAT_SPEED_DEFAULT})`);
 ok(CAT_ENERGY_DEFAULT === 24000, `дефолт энергии kitty-web = 24000 (${CAT_ENERGY_DEFAULT})`);
 ok(CAT_EXTRA_FEED_DEFAULT === 100, `дефолт прогона kitty-web = 100 (${CAT_EXTRA_FEED_DEFAULT})`);
 ok(CAT_FLUSH_MTU === 200, `flush-буфер kitty-web = 200 Б (${CAT_FLUSH_MTU})`);
@@ -209,7 +210,7 @@ ok(!isCatLineBlank(new Uint8Array([0, 0, 1])), "isCatLineBlank: хоть оди�
   const h = 5;
   const px = new Uint8Array(CAT_WIDTH * h * 4).fill(255);
   for (const y of [1, 2]) px.set([0, 0, 0, 255], (y * CAT_WIDTH) * 4);
-  const seq = buildCatFrameSequence(px, CAT_WIDTH, h, { speed: 32, energy: 24000, extraFeed: 100 });
+  const seq = buildCatFrameSequence(px, CAT_WIDTH, h, { speed: 45, energy: 24000, extraFeed: 100 });
   // Подсчёт кадров по cmd
   const cmds: number[] = [];
   for (const f of seq.frames) cmds.push(f[2]);
@@ -237,11 +238,11 @@ ok(!isCatLineBlank(new Uint8Array([0, 0, 1])), "isCatLineBlank: хоть оди�
     cmds[firstContentIdx - 3] === CAT_CMD.SPEED &&
       cmds[firstContentIdx - 2] === CAT_CMD.FEED &&
       cmds[firstContentIdx - 1] === CAT_CMD.SPEED,
-    "перед первым содержательным BITMAP: set_speed(8) → feed → set_speed(32) (kitty-web)"
+    "перед первым содержательным BITMAP: set_speed(8) → feed → set_speed(45) (v1.0.66)"
   );
   ok(seq.frames[firstContentIdx - 2][6] === 1 && seq.frames[firstContentIdx - 2][7] === 0,
     "межстрочный feed = 1 строка (LE 2 байта)");
-  ok(speeds === 4, `set_speed в кадрах: 8+32 в разрыве и в prepare/finish (${speeds})`);
+  ok(speeds === 4, `set_speed в кадрах: 8+45 в разрыве и в prepare/finish (${speeds})`);
   ok(seq.bitmapLines === 18 && seq.fedLines === 3, `счётчики: 18 BITMAP (16 разгон + 2 контент), 3 пустых в feed — 1 межстрочная + 2 хвостовые (${seq.bitmapLines}/${seq.fedLines})`);
   // Хвостовой FEED = хвостовые пустые (2) + прогон (100) = 102
   let lf: Uint8Array | null = null;

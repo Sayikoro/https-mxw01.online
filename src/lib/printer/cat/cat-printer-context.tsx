@@ -11,8 +11,9 @@
  *    3. printCanvas(canvas) — тот же ч/б конвейер, что у POS-USB/HPRT
  *       (бинарный холст → ресемпл до 384 точек → обрезка пустых полей →
  *       задание cat: prepare + строки + finish);
- *    4. настройки в localStorage (mxw01-cat-*): скорость, энергия, прогон,
- *       размер чанка и пауза (диагностика).
+ *    4. настройки в localStorage (mxw01-cat-*): размер чанка и пауза
+ *       (диагностика). Скорость/энергия/прогон — КРИТИЧЕСКИЕ параметры,
+ *       с v1.0.68 задаются в админке (admin-params.ts, ?api=params).
  *  Ошибки бросаются как Error с ГОТОВЫМ переводом (t()) — вкладки просто
  *  показывают e.message в тосте (как в hprt/usb-printer-context).
  * ============================================================================
@@ -33,13 +34,16 @@ import {
   clampChunk,
   clampDelay,
   type BleProfileInfo,
+  type BtDevice,
   type DiscoveredService,
+  type MxWarmSession,
 } from "@/lib/printer/hprt/ble-transport";
 import {
   isBinaryRgba,
   resampleBinary,
   trimBlankRows,
 } from "@/lib/printer/usb/raster";
+import { useAdminPrinterParams } from "@/lib/printer/admin-params";
 import {
   buildCatFrameSequence,
   CAT_ENERGY_DEFAULT,
@@ -61,9 +65,6 @@ export type CatStatus =
 
 /* --------------------------- localStorage ------------------------------ */
 
-const SPEED_KEY = "mxw01-cat-speed";
-const ENERGY_KEY = "mxw01-cat-energy";
-const FEED_KEY = "mxw01-cat-feed";
 const CHUNK_KEY = "mxw01-cat-chunk";
 const DELAY_KEY = "mxw01-cat-delay";
 
@@ -130,6 +131,11 @@ interface CatPrinterContextValue {
   /** Журнал подключения/отправки (последние 400 строк) */
   logs: string[];
   connect: () => Promise<void>;
+  /** v1.0.66: подключить УЖЕ выбранное объединённой кнопкой устройство
+   *  (пикер открывается один раз, семейство уже определено).
+   *  v1.0.67: warm — тёплая GATT-сессия детекта (detectMxGattFamilyEx):
+   *  транспорт принимает готовые server/tx/rx без переподключения. */
+  connectPreset: (device: BtDevice, warm?: MxWarmSession | null) => Promise<void>;
   disconnect: () => Promise<void>;
   /** Карта сервисов/характеристик подключённого принтера */
   enumerate: () => Promise<DiscoveredService[]>;
@@ -140,13 +146,11 @@ interface CatPrinterContextValue {
   printCanvas: (canvas: HTMLCanvasElement, opts?: CatPrintCanvasOptions) => Promise<void>;
   /** Прогресс отправки последней печати 0…1 */
   progress: number;
-  /* Настройки */
+  /* Настройки: критические (скорость/энергия/прогон) приходят из админки
+   * (admin-params.ts) — сеттеров у них больше нет; чанк/пауза — диагностика */
   speed: number;
-  setSpeed: (n: number) => void;
   energy: number;
-  setEnergy: (n: number) => void;
   extraFeed: number;
-  setExtraFeed: (n: number) => void;
   chunkSize: number;
   setChunkSize: (n: number) => void;
   chunkDelayMs: number;
@@ -176,28 +180,58 @@ export function CatPrinterProvider({
   const [lastError, setLastError] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [progress, setProgress] = useState(0);
-  const [speed, setSpeedState] = useState(CAT_SPEED_DEFAULT);
-  const [energy, setEnergyState] = useState(CAT_ENERGY_DEFAULT);
-  const [extraFeed, setExtraFeedState] = useState(CAT_EXTRA_FEED_DEFAULT);
   const [chunkSize, setChunkSizeState] = useState(CAT_CHUNK_DEFAULT);
   const [chunkDelayMs, setChunkDelayMsState] = useState(CAT_DELAY_DEFAULT);
   const printingRef = useRef(false);
 
+  /* --- v1.0.68: критические параметры — из админки (авторитетные значения
+   * сервера; сеттеров нет, localStorage этих параметров больше не читается).
+   * Хук подписан на стор: после fetch ?api=params значения обновятся сами. --- */
+  const adminParams = useAdminPrinterParams();
+  const speed = clampSpeed(adminParams.catSpeed);
+  const energy = clampEnergy(adminParams.catEnergy);
+  const extraFeed = clampFeed(adminParams.catFeed);
+
+  /* --- v1.0.66: батчинг журнала ------------------------------------------------
+   * Каждая строка журнала раньше означала немедленный setLogs → перерисовку
+   * всего дерева. Во время длинной печати транспорт и обработчик нотификаций
+   * генерируют строки десятки раз в секунду: главный поток голодал,
+   * BLE-записи и опрос паузы запаздывали — принтер печатал рывками
+   * («по 1-2 мм в 1-10 секунд» на длинных ценниках). Теперь строки копятся
+   * в ref-буфере и сбрасываются одним setLogs не чаще раза в 250 мс. */
+  const logBufRef = useRef<string[]>([]);
+  const logTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Время последнего обновления прогресса (троттлинг 4 Гц, v1.0.66) */
+  const lastProgressRef = useRef(0);
+
   const log = useCallback((line: string) => {
-    setLogs((prev) => {
-      const next = prev.length >= 400 ? prev.slice(prev.length - 399) : prev.slice();
-      next.push(line);
-      return next;
-    });
+    logBufRef.current.push(line);
+    if (logTimerRef.current !== null) return;
+    logTimerRef.current = setTimeout(() => {
+      logTimerRef.current = null;
+      const batch = logBufRef.current;
+      logBufRef.current = [];
+      if (batch.length === 0) return;
+      setLogs((prev) => {
+        const next = prev.length + batch.length >= 400 ? prev.slice(prev.length + batch.length - 400) : prev.slice();
+        for (const l of batch) next.push(l);
+        return next;
+      });
+    }, 250);
   }, []);
+
+  /* Финальный сброс буфера журнала при размонтировании */
+  useEffect(
+    () => () => {
+      if (logTimerRef.current !== null) clearTimeout(logTimerRef.current);
+    },
+    []
+  );
 
   /* --- localStorage и живая проверка Web Bluetooth (после монтирования) ---
    * SSR-разметка детерминирована: supported ставится только после mount. */
   useEffect(() => {
     try {
-      setSpeedState(clampSpeed(readLsNumber(SPEED_KEY, CAT_SPEED_DEFAULT)));
-      setEnergyState(clampEnergy(readLsNumber(ENERGY_KEY, CAT_ENERGY_DEFAULT)));
-      setExtraFeedState(clampFeed(readLsNumber(FEED_KEY, CAT_EXTRA_FEED_DEFAULT)));
       setChunkSizeState(clampChunk(readLsNumber(CHUNK_KEY, CAT_CHUNK_DEFAULT)));
       setChunkDelayMsState(clampDelay(readLsNumber(DELAY_KEY, CAT_DELAY_DEFAULT)));
     } catch {
@@ -263,32 +297,44 @@ export function CatPrinterProvider({
     [t]
   );
 
-  const connect = useCallback(async () => {
-    if (!supported) throw new Error(t("cat.unsupported"));
-    if (status === "connecting" || status === "connected" || status === "printing") return;
-    setLastError(null);
-    setStatus("connecting");
-    const tr = ensureTransport();
-    try {
-      const name = await tr.connect(log);
-      setDeviceName(name || "MX10");
-      setProfile(tr.profile);
-      setStatus("connected");
-      log(`${name || "MX10"} — готов к печати (cat-протокол)`);
-      const st = tr.lastCatState();
-      if (st) log(`принтер: ${catStateSummary(st)}`);
-    } catch (e) {
-      setStatus("disconnected");
-      if (e instanceof HprtBleError) {
-        const msg = translateError(e.key);
+  const connectInner = useCallback(
+    async (preset?: BtDevice, warm?: MxWarmSession | null) => {
+      if (!supported) throw new Error(t("cat.unsupported"));
+      if (status === "connecting" || status === "connected" || status === "printing") return;
+      setLastError(null);
+      setStatus("connecting");
+      const tr = ensureTransport();
+      try {
+        const name = await tr.connect(log, preset, warm);
+        setDeviceName(name || "MX10");
+        setProfile(tr.profile);
+        setStatus("connected");
+        log(`${name || "MX10"} — готов к печати (cat-протокол)`);
+        const st = tr.lastCatState();
+        if (st) log(`принтер: ${catStateSummary(st)}`);
+      } catch (e) {
+        setStatus("disconnected");
+        if (e instanceof HprtBleError) {
+          const msg = translateError(e.key);
+          setLastError(msg);
+          throw new Error(msg);
+        }
+        const msg = (e as Error)?.message ?? t("cat.err.connectFailed");
         setLastError(msg);
         throw new Error(msg);
       }
-      const msg = (e as Error)?.message ?? t("cat.err.connectFailed");
-      setLastError(msg);
-      throw new Error(msg);
-    }
-  }, [ensureTransport, log, status, supported, t, translateError]);
+    },
+    [ensureTransport, log, status, supported, t, translateError]
+  );
+
+  const connect = useCallback(() => connectInner(), [connectInner]);
+
+  /** v1.0.66: подключение к устройству, выбранному объединённой BLE-кнопкой.
+   *  v1.0.67: warm — тёплая GATT-сессия детекта (без переподключения). */
+  const connectPreset = useCallback(
+    (device: BtDevice, warm?: MxWarmSession | null) => connectInner(device, warm),
+    [connectInner]
+  );
 
   const disconnect = useCallback(async () => {
     const tr = transportRef.current;
@@ -348,6 +394,7 @@ export function CatPrinterProvider({
       }
       setStatus("printing");
       printingRef.current = true;
+      lastProgressRef.current = 0;
       try {
         // Модель kitty-web: кадры задания (с превращением пустых строк в
         // feed) уходят буферами по 200 Байт целыми кадрами, пауза 20 мс
@@ -364,11 +411,19 @@ export function CatPrinterProvider({
           flushMtu: chunkSize,
           flushDelayMs: chunkDelayMs,
           log,
+          // v1.0.66: прогресс — не чаще 4 Гц (каждый flush — это сотни
+          // вызовов на длинном задании; каждый setProgress рендерил всё
+          // дерево и душил BLE-конвейер). Финальное 1 — всегда.
           onProgress: (p) => {
+            const now = Date.now();
+            if (p < 1 && now - lastProgressRef.current < 250) return;
+            lastProgressRef.current = now;
             setProgress(p);
             opts?.onProgress?.(p);
           },
         });
+        setProgress(1);
+        opts?.onProgress?.(1);
         setStatus("connected");
         log("cat: задание отправлено");
       } catch (e) {
@@ -388,22 +443,7 @@ export function CatPrinterProvider({
     [chunkDelayMs, chunkSize, connect, energy, ensureTransport, extraFeed, log, speed, supported, t, translateError]
   );
 
-  /* Сеттеры с записью в localStorage */
-  const setSpeed = useCallback((n: number) => {
-    const v = clampSpeed(n);
-    setSpeedState(v);
-    writeLs(SPEED_KEY, String(v));
-  }, []);
-  const setEnergy = useCallback((n: number) => {
-    const v = clampEnergy(n);
-    setEnergyState(v);
-    writeLs(ENERGY_KEY, String(v));
-  }, []);
-  const setExtraFeed = useCallback((n: number) => {
-    const v = clampFeed(n);
-    setExtraFeedState(v);
-    writeLs(FEED_KEY, String(v));
-  }, []);
+  /* Сеттеры с записью в localStorage (чанк/пауза — параметры диагностики) */
   const setChunkSize = useCallback((n: number) => {
     const v = clampChunk(n);
     setChunkSizeState(v);
@@ -424,6 +464,7 @@ export function CatPrinterProvider({
       lastError,
       logs,
       connect,
+      connectPreset,
       disconnect,
       enumerate,
       sendRaw,
@@ -431,11 +472,8 @@ export function CatPrinterProvider({
       printCanvas,
       progress,
       speed,
-      setSpeed,
       energy,
-      setEnergy,
       extraFeed,
-      setExtraFeed,
       chunkSize,
       setChunkSize,
       chunkDelayMs,
@@ -449,6 +487,7 @@ export function CatPrinterProvider({
       lastError,
       logs,
       connect,
+      connectPreset,
       disconnect,
       enumerate,
       sendRaw,
@@ -456,11 +495,8 @@ export function CatPrinterProvider({
       printCanvas,
       progress,
       speed,
-      setSpeed,
       energy,
-      setEnergy,
       extraFeed,
-      setExtraFeed,
       chunkSize,
       setChunkSize,
       chunkDelayMs,

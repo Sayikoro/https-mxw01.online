@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Публикация релиза MXW01 на GitHub (v1.0.57+).
+Публикация релиза MXW01 на GitHub (v1.0.57+; канал «как в Лакомке» с v1.0.69).
 
 Что делает:
   1. Собирает чистое дерево исходников в work/github-repo/ — из свежего
@@ -10,10 +10,20 @@
   2. git add -A, коммит «v<версия>»; при ПЕРВОЙ публикации (локальная история
      пуста, а на GitHub уже есть начальный коммит от GitHub) main пушится
      force — история начинается с этого релиза;
-  3. пушит main и тег v<версия> в GitHub;
-  4. создаёт GitHub Release v<версия> (или обновляет существующий) с заметками
-     из секции текущей версии versions.md;
-  5. прикрепляет download/mxw01-deploy-kit.zip ассетом (перезалив при повторе).
+  3. Канал обновлений (как в Лакомке): кит закатывается в ДЕРЕВО ТЕГА —
+     через временный git-worktree создаётся коммит «updates: v<версия>»
+     с файлом updates/mxw01-update-<версия>.zip поверх коммита исходников;
+     тег v<версия> перемещается на этот коммит и пушится. Архив живёт в
+     дереве тега и качается сайтом по raw-ссылке без лимитов api.github.com:
+     https://github.com/<repo>/raw/v<версия>/updates/mxw01-update-<версия>.zip
+     (ассеты релиза — резервный канал для старых панелей);
+  4. Перед упаковкой в тег кит получает git-штамп: короткий SHA коммита
+     релиза дописывается в version.json и update-manifest.json внутри архива
+     (zip-хирургия, локальный mxw01-deploy-kit.zip остаётся байт-в-байт тем же);
+  5. создаёт GitHub Release v<версия> (или обновляет существующий) с заметками
+     из секции текущей версии versions.md и прикрепляет кит ассетом
+     (перезалив при повторе; ассет нужен панелям < v1.0.69, новый канал
+     использует дерево тега).
 
 Переменные окружения:
   GITHUB_TOKEN  — токен с правами «Contents: Read and write» на репозиторий
@@ -40,6 +50,8 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(ROOT, "work", "github-repo")
+WORKTREE = os.path.join(ROOT, "work", "github-updates")
+UPDATES_DIR = "updates"  # папка в дереве тега (канал обновлений, как в Лакомке)
 SITE_TS = os.path.join(ROOT, "src", "lib", "printer", "site.ts")
 VERSIONS_MD = os.path.join(ROOT, "versions.md")
 SRC_ZIPS = os.path.join(ROOT, "download", "mxw01-site-source-*.zip")
@@ -119,6 +131,61 @@ def release_notes(ver: str) -> str:
     return f"MXW01 Web Terminal {ver}\n\n{m.group(1).strip()}\n"
 
 
+def restamp_kit(kit_path: str, git_sha: str, dry: bool) -> None:
+    """Git-штамп релиза внутри кита: version.json + update-manifest.json.
+
+    К моменту публикации коммит v<версия> уже создан — SHA честный
+    (инвариант «сначала commit, потом build» в исполнении MXW01: сборка
+    пекётся из исходников, а штамп ставится в момент коммита).
+    Локальный кит перезаписывается — архив в теге и у владельца совпадают.
+    """
+    if dry:
+        print(f"  (dry) штамп git={git_sha} → version.json + update-manifest.json в ките")
+        return
+    with zipfile.ZipFile(kit_path) as z:
+        entries = {n: z.read(n) for n in z.namelist()}
+    for name, key in (("version.json", "git"), ("update-manifest.json", "git")):
+        if name not in entries:
+            fail(f"В ките нет {name} — пересоберите кит (package-deploy.py)")
+        j = json.loads(entries[name].decode("utf-8"))
+        j[key] = git_sha
+        entries[name] = json.dumps(j, ensure_ascii=False, indent=2).encode("utf-8")
+    tmp = kit_path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name, blob in entries.items():
+            z.writestr(name, blob)
+    os.replace(tmp, kit_path)
+    print(f"  ✓ git-штамп {git_sha} записан в version.json и update-manifest.json кита")
+
+
+def publish_tag_tree(ver: str, kit: str, dry: bool) -> None:
+    """Архив updates/mxw01-update-<версия>.zip — в ДЕРЕВО ТЕГА (как в Лакомке).
+
+    worktree от HEAD коммита исходников → файл в updates/ → коммит →
+    тег v<версия> перемещается на этот коммит (в дереве тега лежит вся
+    история + папка updates/). Коммит updates/ на main НЕ попадает —
+    как в эталонной системе.
+    """
+    if dry:
+        print(f"  (dry) worktree от HEAD → {UPDATES_DIR}/mxw01-update-{ver}.zip → "
+              f"коммит «updates: v{ver}» → тег v{ver} на него")
+        return
+    run(["git", "worktree", "remove", "--force", WORKTREE], cwd=WORK, ok_codes=(0, 128))
+    run(["git", "worktree", "add", "--detach", WORKTREE, "HEAD"], cwd=WORK)
+    try:
+        os.makedirs(os.path.join(WORKTREE, UPDATES_DIR), exist_ok=True)
+        dest = os.path.join(WORKTREE, UPDATES_DIR, f"mxw01-update-{ver}.zip")
+        shutil.copyfile(kit, dest)
+        run(["git", "add", UPDATES_DIR], cwd=WORKTREE)
+        run(["git", "-c", f"user.name={GIT_NAME}", "-c", f"user.email={GIT_EMAIL}",
+             "commit", "-m", f"updates: v{ver}"], cwd=WORKTREE)
+        upd_sha = run(["git", "rev-parse", "--short", "HEAD"], cwd=WORKTREE).strip()
+    finally:
+        run(["git", "worktree", "remove", "--force", WORKTREE], cwd=WORK, ok_codes=(0, 128))
+    run(["git", "tag", "-f", f"v{ver}", upd_sha], cwd=WORK)
+    print(f"  ✓ {UPDATES_DIR}/mxw01-update-{ver}.zip закоммичен в дерево тега ({upd_sha})")
+
+
 def refresh_tree(src_zip: str, dry: bool) -> None:
     """Чистое дерево исходников в work/github-repo/ (.git сохраняется)."""
     if dry:
@@ -141,11 +208,11 @@ def refresh_tree(src_zip: str, dry: bool) -> None:
         z.extractall(WORK)
 
 
-def git_commit_and_push(ver: str, repo: str, token: str, dry: bool) -> None:
+def git_commit_and_push(ver: str, repo: str, token: str, dry: bool) -> str:
     tag = f"v{ver}"
     if dry:
         print(f"  (dry) commit «{tag}», push main+{tag} → {repo}")
-        return
+        return ""
     # Первый релиз поверх начального коммита GitHub публикуется force:
     # локальная история (из свежего дерева) не содержит «Initial commit».
     had_commits = bool(run(["git", "rev-parse", "--verify", "HEAD"],
@@ -157,19 +224,19 @@ def git_commit_and_push(ver: str, repo: str, token: str, dry: bool) -> None:
         print(f"  ✓ коммит {tag} создан")
     else:
         print("  · изменений в исходниках нет — коммит не нужен")
-    run(["git", "tag", "-f", tag], cwd=WORK)
+    src_sha = run(["git", "rev-parse", "--short", "HEAD"], cwd=WORK).strip()
     url = f"https://x-access-token:{token}@github.com/{repo}.git"
     push_args = ["git", "push"] + (["--force"] if not had_commits else []) + [url, "main"]
     run(push_args, cwd=WORK)
-    run(["git", "push", "--force", url, f"refs/tags/{tag}:refs/tags/{tag}"], cwd=WORK)
-    print(f"  ✓ push main + {tag} → github.com/{repo}")
+    print(f"  ✓ push main ({src_sha}) → github.com/{repo}")
+    return src_sha
 
 
 def publish_release(ver: str, repo: str, token: str, dry: bool) -> None:
     tag = f"v{ver}"
     notes = release_notes(ver)
     if dry:
-        print(f"  (dry) Release {tag} → {repo}, ассет {os.path.basename(KIT)}")
+        print(f"  (dry) Release {tag} «Обновление v{ver}» → {repo}, ассет {os.path.basename(KIT)}")
         print("  --- заметки релиза (превью) ---")
         for line in notes.splitlines()[:6]:
             print(f"  | {line}")
@@ -180,18 +247,18 @@ def publish_release(ver: str, repo: str, token: str, dry: bool) -> None:
     if code == 200:
         rel_id = rel["id"]
         gh("PATCH", f"{API}/repos/{repo}/releases/{rel_id}", token,
-           payload={"name": tag, "body": notes, "draft": False, "prerelease": False})
+           payload={"name": f"Обновление v{ver}", "body": notes, "draft": False, "prerelease": False})
         print(f"  ✓ Release {tag} обновлён")
     elif code == 404:
         code, rel = gh("POST", f"{API}/repos/{repo}/releases", token,
-                       payload={"tag_name": tag, "name": tag, "body": notes})
+                       payload={"tag_name": tag, "name": f"Обновление v{ver}", "body": notes})
         if code not in (201, 200):
             fail(f"Release не создан (код {code}): {json.dumps(rel, ensure_ascii=False)[:300]}")
         rel_id = rel["id"]
         print(f"  ✓ Release {tag} создан")
     else:
         fail(f"Не удалось получить релиз {tag} (код {code})")
-    # Ассет: перезалив при повторе
+    # Ассет: перезалив при повторе (резервный канал для панелей < v1.0.69)
     code, rel = gh("GET", f"{API}/repos/{repo}/releases/tags/{tag}", token)
     for a in rel.get("assets", []):
         if a.get("name") == os.path.basename(KIT):
@@ -203,6 +270,15 @@ def publish_release(ver: str, repo: str, token: str, dry: bool) -> None:
     if code not in (201, 200):
         fail(f"Ассет не загружен (код {code})")
     print(f"  ✓ ассет {os.path.basename(KIT)} ({len(data) // 1024} КБ) прикреплён к {tag}")
+    # Верификация канала: raw-ссылка дерева тега должна отвечать
+    raw = f"https://github.com/{repo}/raw/{tag}/{UPDATES_DIR}/mxw01-update-{ver}.zip"
+    req = urllib.request.Request(raw, method="HEAD", headers={"User-Agent": "MXW01-updater/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            clen = r.headers.get("Content-Length") or "?"
+            print(f"  ✓ канал: {raw} → HTTP {r.status}, {int(clen) // 1024 if str(clen).isdigit() else '?'} КБ")
+    except OSError as e:
+        print(f"  ⚠ raw-ссылка не проверена ({e}) — сверьте вручную перед применением")
 
 
 def main() -> int:
@@ -230,10 +306,20 @@ def main() -> int:
     if ver not in os.path.basename(src_zip):
         fail(f"Архив исходников {os.path.basename(src_zip)} не версии {ver} — пересоберите package-source.py")
     print(f"  · дерево: {os.path.basename(src_zip)}")
+    if not os.path.exists(KIT) and not dry:
+        fail("Нет download/mxw01-deploy-kit.zip — сначала соберите кит (build-static.sh)")
     refresh_tree(src_zip, dry)
-    git_commit_and_push(ver, repo, token, dry)
+    src_sha = git_commit_and_push(ver, repo, token, dry)
+    if src_sha:
+        restamp_kit(KIT, src_sha, dry)
+    publish_tag_tree(ver, KIT, dry)
+    if not dry:
+        tag_url = f"https://x-access-token:{token}@github.com/{repo}.git"
+        run(["git", "push", "--force", tag_url, f"refs/tags/v{ver}:refs/tags/v{ver}"], cwd=WORK)
+        print(f"  ✓ push тег v{ver} (дерево с updates/) → github.com/{repo}")
     publish_release(ver, repo, token, dry)
-    print(f"✓ Готово: https://github.com/{repo}/releases/tag/{tag}")
+    print(f"✓ Готово: https://github.com/{repo}/releases/tag/v{ver}")
+    print(f"  канал обновлений: https://github.com/{repo}/raw/v{ver}/{UPDATES_DIR}/mxw01-update-{ver}.zip")
     return 0
 
 

@@ -109,6 +109,10 @@ function btMockInit() {
     getCharacteristic: async () => writeChar,
     getCharacteristics: async () => [writeChar],
   };
+  /* uuid приходит и числом (0xff00), и полной строкой — нормализуем;
+     строгий ответ: чужие сервисы — NotFoundError (как настоящий GATT),
+     иначе первый профиль AE30 из списка перехватывает матч */
+  const hexOf = (u) => (typeof u === "number" ? u.toString(16) : String(u).toLowerCase().slice(4, 8));
   const device = {
     id: "mock-hprt",
     name: "HM-T260LR",
@@ -122,7 +126,11 @@ function btMockInit() {
       disconnect: () => {
         device.gatt.connected = false;
       },
-      getPrimaryService: async () => svcFF00,
+      getPrimaryService: async (uuid) => {
+        const h = hexOf(uuid);
+        if (h === "ff00" || h === "1800" || h === "180a") return svcFF00;
+        throw new Error("NotFoundError: service " + uuid);
+      },
       getPrimaryServices: async () => [svcFF00],
     },
   };
@@ -261,9 +269,13 @@ async function main() {
       "размер этикетки по умолчанию 48 мм"
     );
     ok(
-      (await page.locator('[data-testid="hprt-protocol-tspl"]').getAttribute("aria-pressed")) === "true",
-      "язык команд по умолчанию TSPL"
+      (await page.locator('[data-testid="hprt-protocol-tspl"]').count()) === 0,
+      "переключателя языка команд в Настройках больше нет (критический параметр — в админке, v1.0.68)"
     );
+    const critHprt = page.locator('[data-testid="crit-params"]');
+    await critHprt.waitFor({ state: "visible", timeout: 5000 });
+    ok(/HPRT:\s*8\s*·\s*TSPL/.test((await critHprt.innerText()).replace(/\s+/g, " ")),
+      "крит-блок показывает HPRT 8 · TSPL (значения из админки)");
     await page.screenshot({ path: path.join(WORK, "v155-hprt-settings.png") });
 
     // Диалог закрыть (Escape), печать с gap-носителем (ждём начало нового
@@ -325,7 +337,11 @@ async function main() {
 
     // Версия приложения
     const ver = await page.locator('[data-testid="app-version"]').innerText();
-    ok(ver.includes("1.0.56"), `в Настройках версия 1.0.56 (${ver.trim()})`);
+    /* Версия — из src/lib/printer/site.ts (APP_VERSION), а не хардкод:
+       тест не должен падать на каждом бампе версии */
+    const siteTs = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "lib", "printer", "site.ts"), "utf8");
+    const appVer = (siteTs.match(/APP_VERSION\s*=\s*"([0-9.]+)"/) || [])[1] || "";
+    ok(ver.includes(appVer), `в Настройках версия v${appVer} (${ver.trim()})`);
 
     // Перезагрузка: транспорт HPRT восстановился, чип снова на месте
     await page.reload({ waitUntil: "domcontentloaded" });

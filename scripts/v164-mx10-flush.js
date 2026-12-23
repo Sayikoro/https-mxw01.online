@@ -99,8 +99,31 @@ const CAT_AE30_STUB = `
   const writeChar = {
     properties: { write: true, writeWithoutResponse: true, read: false, notify: false, indicate: false },
     uuid: "0000ae01-0000-1000-8000-00805f9b34fb",
-    writeValue: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
-    writeValueWithoutResponse: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
+    /* Реальный «котиковый» отвечает на запрос состояния (51 78 a3 …):
+       детект объединённой кнопки и хвост задания получают кадр "готов".
+       Запись протоколируется как раньше. */
+    writeValue: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
+    writeValueWithoutResponse: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
   };
   const notifyChar = {
     properties: { write: false, writeWithoutResponse: false, read: false, notify: true, indicate: false },
@@ -122,7 +145,9 @@ const CAT_AE30_STUB = `
   };
   const server = {
     connected: true,
-    connect: async () => server,
+    /* Как настоящий GATT: connect() возвращает connected=true (детект
+       объединённой кнопки разрывает свою сессию до передачи устройства) */
+    connect: async () => { server.connected = true; return server; },
     disconnect: () => { server.connected = false; },
     getPrimaryService: async (uuid) => {
       if (num(uuid) === 0xae30) return service;
@@ -133,7 +158,7 @@ const CAT_AE30_STUB = `
   const device = {
     id: "cat-ae30", name: "MX10",
     addEventListener: () => {}, removeEventListener: () => {},
-    gatt: { connected: true, connect: () => Promise.resolve(server), disconnect: () => {} },
+    gatt: { connected: true, connect: () => { server.connected = true; return Promise.resolve(server); }, disconnect: () => {} },
   };
   try {
     Object.defineProperty(navigator, "bluetooth", {
@@ -205,10 +230,14 @@ function parseFrames(flat) {
   return { ok: true, at: -1, frames };
 }
 
+/* v1.0.66: «MX10 (cat)» слился с Bluetooth — одна кнопка сама определяет
+   семейство по GATT-зондам (стаб отвечает на cat-зонд → оранжевый чип) */
 async function switchToCatAndConnect(page) {
-  await page.locator('[data-testid="transport-select"]').click();
-  await page.locator('[data-testid="transport-cat"]').click();
-  await page.locator('[data-testid="cat-connect"]').click();
+  await page.waitForFunction(() => {
+    const b = document.querySelector('[data-testid="ble-connect"]');
+    return b && !b.disabled;
+  }, { timeout: 15000 });
+  await page.locator('[data-testid="ble-connect"]').click();
   await page.waitForFunction(
     () => document.querySelectorAll("header span.bg-orange-600").length === 1,
     { timeout: 15000 }
@@ -241,7 +270,9 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
     await page.waitForFunction(
       (tail) => {
         const w = window.__catWritten ? window.__catWritten() : [];
-        if (!w.length) return false;
+        // >2 записей: первые две — зонды детекта объединённой кнопки (второй
+        // зонд байт-в-байт равен хвосту задания), само задание ещё не шло
+        if (w.length <= 2) return false;
         const last = w.flat().slice(-9).map((b) => b.toString(16).padStart(2, "0")).join(" ");
         return last === tail;
       },
@@ -260,8 +291,12 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
     ok(stats.writes.length >= Math.ceil(stats.bytes / 200),
       `A: записей ≥ ⌈байты/200⌉ (${stats.writes.length} ≥ ${Math.ceil(stats.bytes / 200)})`);
 
-    // Поток разбирается на кадры 51 78 … с верным CRC — записи не рвут кадры
-    const flat = await page.evaluate(() => window.__catWritten().flat());
+    // Поток разбирается на кадры 51 78 … с верным CRC — записи не рвут кадры.
+    // Зонды детекта объединённой кнопки (MXW01 22 21 …) не являются cat-кадрами
+    // по определению — отфильтровываем записи, начинающиеся не с 51 78.
+    const flat = await page.evaluate(() =>
+      window.__catWritten().filter((b) => b[0] === 0x51 && b[1] === 0x78).flat()
+    );
     const parsed = parseFrames(flat);
     ok(parsed.ok, `B: поток целиком разбирается на кадры с CRC (${parsed.ok ? "ok" : "обрыв на " + parsed.at})`);
     const cmds = parsed.frames.map((f) => f.cmd);
@@ -269,11 +304,11 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
     const feeds = cmds.filter((c) => c === 0xa1).length;
     ok(bitmaps >= 1, `B: в потоке есть BITMAP-кадры 0xa2 (${bitmaps})`);
     ok(feeds >= 1, `B: пустые строки ушли в FEED 0xa1 (${feeds} кадров)`);
-    // Дефолты kitty-web: set_speed(32) в prepare и set_energy(24000 = DC 05)
-    const speeds32 = parsed.frames.filter(
-      (f) => f.cmd === 0xbd && f.len === 1 && flat[f.start + 6] === 32
+    // Дефолты v1.0.66: set_speed(45) в prepare и set_energy(24000 = DC 05)
+    const speeds45 = parsed.frames.filter(
+      (f) => f.cmd === 0xbd && f.len === 1 && flat[f.start + 6] === 45
     ).length;
-    ok(speeds32 >= 1, `B: set_speed(32) — дефолт kitty-web (${speeds32} кадров)`);
+    ok(speeds45 >= 1, `B: set_speed(45) — дефолт v1.0.66 (${speeds45} кадров)`);
     const energy = parsed.frames.find((f) => f.cmd === 0xaf && f.len === 2);
     ok(!!energy && flat[energy.start + 6] === 0xc0 && flat[energy.start + 7] === 0x5d,
       `B: set_energy(24000 = C0 5D LE) — дефолт kitty-web (${energy ? flat[energy.start + 6] + (flat[energy.start + 7] << 8) : "нет"})`);
@@ -317,7 +352,9 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
     await page.waitForFunction(
       (tail) => {
         const w = window.__catWritten ? window.__catWritten() : [];
-        if (!w.length) return false;
+        // >2 записей: первые две — зонды детекта объединённой кнопки (второй
+        // зонд байт-в-байт равен хвосту задания), само задание ещё не шло
+        if (w.length <= 2) return false;
         const last = w.flat().slice(-9).map((b) => b.toString(16).padStart(2, "0")).join(" ");
         return last === tail;
       },
@@ -357,8 +394,12 @@ const JOB_TAIL = "51 78 a3 00 01 00 00 00 ff";
       return els.map((e) => e.textContent || "").join(" | ");
     });
     ok(/бумаг|out of paper/i.test(toastText), `E: тост честно про бумагу («${toastText.slice(0, 80)}»)`);
-    const bytes = await page.evaluate(() => window.__catWritten().flat().length);
-    ok(bytes === 0, `E: при отсутствии бумаги задание не отправлялось (${bytes} Б)`);
+    const probe = await page.evaluate(() => {
+      const w = window.__catWritten();
+      return { n: w.length, bytes: w.flat().length };
+    });
+    ok(probe.n <= 2 && probe.bytes <= 18,
+      `E: при отсутствии бумаги задание не отправлялось (${probe.n} записей / ${probe.bytes} Б, из них зонды — 2/18)`);
 
     await closeAllDialogs(page);
     await ctx.close();

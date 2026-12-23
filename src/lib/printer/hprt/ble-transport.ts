@@ -46,7 +46,9 @@ interface BtCharacteristic {
   writeValue(data: BufferSource): Promise<void>;
   writeValueWithoutResponse(data: BufferSource): Promise<void>;
   startNotifications(): Promise<BtCharacteristic>;
+  stopNotifications(): Promise<BtCharacteristic>;
   addEventListener(type: "characteristicvaluechanged", listener: (e: Event) => void): void;
+  removeEventListener(type: "characteristicvaluechanged", listener: (e: Event) => void): void;
 }
 
 interface BtService {
@@ -69,6 +71,13 @@ interface BtDevice {
   gatt?: BtServer;
   addEventListener(type: "gattserverdisconnected", listener: () => void): void;
 }
+
+/* - v1.0.66: экспортируется для объединённой BLE-кнопки (pickBleDevice →
+   detectMxGattFamily → connectPreset нужного контекста). v1.0.67: экспорт
+   GATT-типов — «тёплая» передача сессии детекта в cat-транспорт без
+   переподключения (дешёвые cat-клоны часто не успевают принять второе
+   подключение сразу после разрыва первого). - */
+export type { BtDevice, BtCharacteristic, BtService, BtServer };
 
 interface BtNavigator {
   bluetooth?: {
@@ -98,7 +107,11 @@ import {
   catStateSummary,
   CAT_FLUSH_DELAY_MS,
   CAT_FLUSH_MTU,
+  CAT_STALE_PAUSE_MS,
   CAT_TAIL_DRAIN_MS,
+  CAT_CMD,
+  CAT_TYPE_TRANSFER,
+  makeFrame,
   type CatPrinterState,
 } from "../cat/cat-protocol";
 
@@ -303,6 +316,8 @@ export class HprtBleTransport {
   onDisconnected: (() => void) | null = null;
   /** Последнее состояние «котикового» принтера из нотификаций (или null) */
   private catState: CatPrinterState | null = null;
+  /** Время (ms) последнего кадра состояния — для оценки «свежести» паузы (v1.0.66) */
+  private catStateAt = 0;
   /** Вызывается при каждом кадре состояния 51 78 … 01 (журнал/diagnostics) */
   onCatState: HprtCatStateFn | null = null;
 
@@ -322,20 +337,72 @@ export class HprtBleTransport {
   /**
    * Подключение: системный выбор устройства (user gesture) → GATT →
    * автопрофиль → подписка на notify (если есть). Возвращает имя устройства.
+   * v1.0.66: preset — устройство, УЖЕ выбранное объединённой BLE-кнопкой
+   * (pickBleDevice + detectMxGattFamily): диалог не открывается второй раз,
+   * транспорт подключается к готовому BluetoothDevice.
+   * v1.0.67: warm — «тёплая» GATT-сессия от детекта (detectMxGattFamilyEx):
+   * транспорт НЕ вызывает gatt.connect вовсе, а принимает готовые
+   * server/tx/rx — дешёвые cat-клоны часто отказывают второму подключению
+   * сразу после разрыва первого («профиль есть — подключения нет»).
    */
-  async connect(log?: HprtLogFn): Promise<string> {
+  async connect(log?: HprtLogFn, preset?: BtDevice, warm?: MxWarmSession | null): Promise<string> {
     const bt = (navigator as unknown as BtNavigator).bluetooth;
-    if (!bt || typeof bt.requestDevice !== "function") throw new HprtBleError("noApi");
-    log?.(`${stamp()} ↔ requestDevice (acceptAllDevices, ${HPRT_OPTIONAL_SERVICES.length} services)`);
+    /* Тёплая сессия валидна, если сервер ещё подключён и write-канал есть */
+    const useWarm = !!(warm && warm.server?.connected && warm.tx);
+    if (!preset && !useWarm && (!bt || typeof bt.requestDevice !== "function"))
+      throw new HprtBleError("noApi");
     let device: BtDevice;
-    try {
-      device = await bt.requestDevice({
-        acceptAllDevices: true,
-        optionalServices: HPRT_OPTIONAL_SERVICES,
-      });
-    } catch (e) {
-      log?.(`${stamp()} ✕ requestDevice: ${(e as Error)?.name ?? "?"}`);
-      throw new HprtBleError("cancelled", e);
+    let server: BtServer;
+    let found: { info: BleProfileInfo; char: BtCharacteristic; notify: BtCharacteristic | null };
+    if (useWarm) {
+      device = preset!;
+      server = warm!.server;
+      found = {
+        char: warm!.tx,
+        notify: warm!.rx,
+        info: {
+          name: "AE30 (cat, warm)",
+          serviceUuid: warm!.serviceUuid,
+          writeUuid: warm!.tx.uuid,
+          notifyUuid: warm!.rx?.uuid ?? null,
+          writeWithoutResponse: warm!.tx.properties.writeWithoutResponse && !warm!.tx.properties.write,
+        },
+      };
+      log?.(
+        `${stamp()} ↔ устройство уже выбрано (объединённая BLE-кнопка): ${device.name ?? device.id}`
+      );
+      /* v1.0.67 — ГЛАВНОЕ: ни requestDevice, ни gatt.connect — сессия детекта
+       * передаётся как есть; повторного рукопожатия с прошивкой нет вовсе */
+      log?.(`${stamp()} ✓ GATT-сессия детекта принята без переподключения (warm)`);
+    } else {
+      if (!preset) {
+        log?.(`${stamp()} ↔ requestDevice (acceptAllDevices, ${HPRT_OPTIONAL_SERVICES.length} services)`);
+        try {
+          device = await bt!.requestDevice({
+            acceptAllDevices: true,
+            optionalServices: HPRT_OPTIONAL_SERVICES,
+          });
+        } catch (e) {
+          log?.(`${stamp()} ✕ requestDevice: ${(e as Error)?.name ?? "?"}`);
+          throw new HprtBleError("cancelled", e);
+        }
+      } else {
+        device = preset;
+        log?.(
+          `${stamp()} ↔ устройство уже выбрано (объединённая BLE-кнопка): ${device.name ?? device.id}`
+        );
+      }
+      log?.(`${stamp()} ✓ device: ${device.name ?? device.id}`);
+      if (!device.gatt) throw new HprtBleError("noGatt");
+      try {
+        /* v1.0.67: с повторами — дешёвая прошивка не всегда успевает
+         * принять новое подключение сразу после разрыва предыдущего */
+        server = await gattConnectRetry(device.gatt, log);
+      } catch (e) {
+        log?.(`${stamp()} ✕ gatt.connect: ${(e as Error)?.message ?? "?"}`);
+        throw new HprtBleError("noGatt", e);
+      }
+      found = await this.detectProfile(server, log);
     }
     this.device = device;
     device.addEventListener("gattserverdisconnected", () => {
@@ -347,17 +414,7 @@ export class HprtBleTransport {
       this.catState = null;
       this.onDisconnected?.();
     });
-    log?.(`${stamp()} ✓ device: ${device.name ?? device.id}`);
-    if (!device.gatt) throw new HprtBleError("noGatt");
-    let server: BtServer;
-    try {
-      server = await device.gatt.connect();
-    } catch (e) {
-      log?.(`${stamp()} ✕ gatt.connect: ${(e as Error)?.message ?? "?"}`);
-      throw new HprtBleError("noGatt", e);
-    }
     this.server = server;
-    const found = await this.detectProfile(server, log);
     this.writeChar = found.char;
     this.profile = found.info;
     log?.(`${stamp()} ✓ profile: ${found.info.name}`);
@@ -371,21 +428,30 @@ export class HprtBleTransport {
         found.notify.addEventListener("characteristicvaluechanged", (ev) => {
           const dv = (ev.target as { value?: DataView })?.value;
           if (!dv) return;
-          log?.(`${stamp()} ← ${hex(dv)}`);
           // Кадры состояния «котикового» принтера (51 78 … 01): бумага,
           // крышка, перегрев, пауза подачи. Для остальных принтеров (TSPL,
           // HPRT) кадр не совпадёт — парсер вернёт null.
           const bytes = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
           const state = catParseState(bytes);
           if (state) {
+            // v1.0.66: НЕ дампим каждую нотификацию в журнал (раньше был
+            // «← hex» на КАЖДЫЙ кадр). Во время длинной печати MX10 присылает
+            // сотни кадров состояния: каждый вызов log() → setLogs →
+            // перерисовка всего дерева — главный поток голодал, BLE-записи
+            // и опрос паузы запаздывали на сотни мс, печать шла рывками
+            // («по 1-2 мм в 1-10 секунд»). В журнал попадают только СМЕНЫ
+            // состояния; сырой hex — только для прочих (не state) кадров.
             const changed =
               !this.catState || this.catState.raw !== state.raw;
             this.catState = state;
+            this.catStateAt = Date.now();
             if (changed) {
               log?.(`${stamp()} ← состояние принтера: ${catStateSummary(state)}`);
               this.onCatState?.(state);
             }
+            return;
           }
+          log?.(`${stamp()} ← ${hex(dv)}`);
         });
         log?.(`${stamp()} ✓ notify ${found.info.notifyUuid}`);
       } catch {
@@ -495,9 +561,21 @@ export class HprtBleTransport {
   /**
    * Ждать, пока принтер снимет паузу подачи (кадры 51 78 … 01, бит 0x10 —
    * буфер печати полон — так делает kitty-web: while (state.pause) delay).
-   * Без этого пот streamed задание переполняет буфер принтера: модуль
+   * Без этого поток streamed задание переполняет буфер принтера: модуль
    * теряет байты, парсер теряет кадры — принтер молчит при честном тосте
    * «отправлено» (ровно тот отчёт, что привёл к v1.0.63).
+   *
+   * v1.0.66: опрос 100 мс → 30 мс. Каждый лишний цикл опроса — прямая
+   * задержка подачи: принтер уже готов принимать, а мы ещё спим. На
+   * длинных заданиях пауза/резюм чередуются десятки раз — прежние 100 мс
+   * набегали в секунды простоя («по 1-2 мм в 1-10 секунд»). Бюджет тот
+   * же ~18 с (600 × 30 мс) — при зависшем бите честный отказ pause.
+   *
+   * v1.0.66 (уточнение): УСТАРЕВШАЯ пауза распознаётся по возрасту кадра
+   * состояния (CAT_STALE_PAUSE_MS): если бит пришёл давно и с тех пор
+   * принтер молчал — это хвост ПРОШЛОЙ печати, ждать его резюма бессмысленно
+   * (принтер простаивает — резюме не придёт никогда). СВЕЖУЮ паузу (кадр
+   * только что) ждём честно — она означает, что буфер полон ПРЯМО СЕЙЧАС.
    */
   private async waitForPrinterReady(log?: HprtLogFn): Promise<void> {
     const st = this.catState;
@@ -507,11 +585,18 @@ export class HprtBleTransport {
     if (st.overheat) throw new HprtBleError("overheat");
     if (st.lowPower) throw new HprtBleError("lowPower");
     if (!st.pause) return;
+    const age = Date.now() - this.catStateAt;
+    if (age > CAT_STALE_PAUSE_MS) {
+      /* Хвост прошлой печати: бит паузы без свежих кадров состояния */
+      this.catState = { ...st, pause: false };
+      log?.(`${stamp()} · пауза устарела (кадр ${Math.round(age / 1000)} с назад, принтер молчит) — считаем приём открытым`);
+      return;
+    }
     let waits = 0;
     log?.(`${stamp()} ⏸ принтер приостановил приём (буфер полон) — ждём…`);
     while (this.catState?.pause) {
-      if (++waits > 200) throw new HprtBleError("pause"); // ~20 с
-      await sleep(100);
+      if (++waits > 600) throw new HprtBleError("pause"); // ~18 с
+      await sleep(30);
     }
     log?.(`${stamp()} ▶ пауза снята — продолжаем`);
   }
@@ -669,6 +754,10 @@ export class HprtBleTransport {
     let sentBytes = 0;
     let flushes = 0;
     try {
+      /* v1.0.66: устаревший бит паузы от прошлой печати теперь гасится
+         ВНУТРИ waitForPrinterReady — по возрасту кадра состояния
+         (CAT_STALE_PAUSE_MS), а не вслепую: слепой сброс глотал и НАСТОЯЩУЮ
+         паузу, пришедшую прямо перед печатью (нашёл Playwright-регресс v163). */
       const write = async (data: Uint8Array<ArrayBuffer>): Promise<void> => {
         try {
           if (fast) await ch.writeValueWithoutResponse(data);
@@ -725,3 +814,265 @@ export class HprtBleTransport {
 }
 
 export { clampChunk, clampDelay, stamp as hprtStamp };
+
+/* -------------- Объединённая BLE-кнопка MX-серии (v1.0.66) -------------- */
+
+/**
+ * Выбор устройства для объединённой Bluetooth-кнопки (MXW01 + вся MX-серия
+ * «котиковых»). Пикер — acceptAllDevices с полным optionalServices, как у
+ * cat/HPRT-транспорта: фильтр по сервисам (ae30/af30, как у старого драйвера
+ * MXW01) потерял бы «котиковых» с серийными профилями ab00/ff00/ae00.
+ * Бросает HprtBleError("cancelled") при отмене выбора.
+ */
+export async function pickBleDevice(log?: HprtLogFn): Promise<BtDevice> {
+  const bt = (navigator as unknown as BtNavigator).bluetooth;
+  if (!bt || typeof bt.requestDevice !== "function") throw new HprtBleError("noApi");
+  log?.(`${stamp()} ↔ requestDevice (объединённая кнопка, ${HPRT_OPTIONAL_SERVICES.length} services)`);
+  try {
+    return await bt.requestDevice({ acceptAllDevices: true, optionalServices: HPRT_OPTIONAL_SERVICES });
+  } catch (e) {
+    log?.(`${stamp()} ✕ requestDevice: ${(e as Error)?.name ?? "?"}`);
+    throw new HprtBleError("cancelled", e);
+  }
+}
+
+export type MxGattFamily = "mxw01" | "cat";
+
+/** Фиксированный зондр MXW01 — запрос статуса GetStatus (0xa1) драйвера
+ *  mxw01-thermal-printer: b(161, [0]) = [22 21 a1 00 01 00 | 00 | crc | ff];
+ *  CRC-8 poly 0x07 от [0x00] = 0x00. Кадр постоянный, считаем один раз. */
+const MXW01_PROBE = new Uint8Array([0x22, 0x21, 0xa1, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff]);
+/** Зондр «котиковых» — get_device_state (0xa3); настоящий принтер отвечает
+ *  кадром состояния 51 78 … на ae02. Тот же формат, что хвост задания. */
+const CAT_PROBE = makeFrame(CAT_CMD.GET_DEVICE_STATE, [0x00], CAT_TYPE_TRANSFER) as Uint8Array<ArrayBuffer>;
+
+function btWrite(ch: BtCharacteristic, data: Uint8Array<ArrayBuffer>): Promise<void> {
+  return ch.properties.writeWithoutResponse && !ch.properties.write
+    ? ch.writeValueWithoutResponse(data)
+    : ch.writeValue(data);
+}
+
+/**
+ * GATT-подключение с повторами (v1.0.67): дешёвые cat-клоны после разрыва
+ * предыдущей сессии не всегда успевают принять новое подключение — Chrome
+ * отдаёт «GATT Server is disconnected»/«Network Error» на первой попытке.
+ * 3 попытки с паузой 400 мс: для прошивки это мгновение, для пользователя —
+ * разница между «Не удалось подключиться» и рабочей печатью.
+ */
+async function gattConnectRetry(
+  gatt: { connect(): Promise<BtServer> },
+  log?: HprtLogFn,
+  attempts = 3
+): Promise<BtServer> {
+  let last: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await gatt.connect();
+    } catch (e) {
+      last = e;
+      if (i < attempts - 1) {
+        log?.(
+          `${stamp()} ! gatt.connect попытка ${i + 1}/${attempts} не прошла — повтор через 400 мс`
+        );
+        await sleep(400);
+      }
+    }
+  }
+  throw last;
+}
+
+/**
+ * «Тёплая» GATT-сессия детекта (v1.0.67): артефакты успешного зондирования
+ * для передачи в cat-транспорт БЕЗ переподключения. Раньше детект закрывал
+ * свою GATT-сессию, и транспорт открывал новую — на дешёвой прошивке MX-клонов
+ * второе подключение сразу после разрыва первого часто проваливалось
+ * («профиль есть — подключения нет»: зондирование проходит, а транспорт
+ * получает отказ gatt.connect). Теперь сессия живёт дальше: transport
+ * использует готовые server/tx/rx и не вызывает gatt.connect вовсе.
+ */
+export interface MxWarmSession {
+  server: BtServer;
+  /** UUID печатного сервиса (для журнала/профиля) */
+  serviceUuid: string;
+  /** write-характеристика печати (ae01) */
+  tx: BtCharacteristic;
+  /** notify-канал состояния (ae02) или null, если его нет */
+  rx: BtCharacteristic | null;
+}
+
+export interface MxDetectResult extends MxWarmSession {
+  family: MxGattFamily;
+}
+
+/** Результат «определить не удалось / артефактов нет» — транспорт подключится сам */
+const MX_DETECT_NO_SESSION: MxDetectResult = {
+  family: "cat",
+  server: null as unknown as BtServer,
+  serviceUuid: "",
+  tx: null as unknown as BtCharacteristic,
+  rx: null,
+};
+
+/**
+ * Автодетект семейства MX-принтера по GATT (объединённая кнопка), v1.0.67:
+ * MXW01 (протокол 22 21 …) или «котиковый» cat (кадры 51 78 …).
+ *
+ * Как решаем: подключаемся к GATT (с повторами), находим печатный сервис
+ * ae30 (af30 — macOS-альтернатива), подписываемся на ae02 и шлём в ae01 зонд
+ * статуса MXW01 (GetStatus 0xa1), следом зонд cat (get_device_state 0xa3);
+ * ответ классифицируем по шапке кадра: 22 21 → MXW01, 51 78 → cat. ЖИВОЙ
+ * MXW01 всегда отвечает на статус-зонд; молчание на оба зонда — «котиковый»
+ * (протоколы взаимно игнорируют чужие кадры, так что зонды безопасны).
+ * Не-MX устройства без ae30/af30 (ab00/ff00/ae00-серия) — сразу cat.
+ *
+ * v1.0.67: GATT-сессия НЕ закрывается — артефакты (server/tx/rx) возвращаются
+ * вызывающему (см. MxWarmSession). Подписка на ae02 и её слушатель снимаются —
+ * транспорт настраивает свои. Старое поведение (закрыть сессию) — обёртка
+ * detectMxGattFamily ниже.
+ */
+export async function detectMxGattFamilyEx(
+  device: BtDevice,
+  log?: HprtLogFn
+): Promise<MxDetectResult> {
+  if (!device.gatt) return MX_DETECT_NO_SESSION;
+  log?.(`${stamp()} ⟲ определяю семейство принтера: ${device.name ?? device.id}`);
+  let server: BtServer;
+  try {
+    server = await gattConnectRetry(device.gatt, log);
+  } catch {
+    return MX_DETECT_NO_SESSION;
+  }
+  const closeQuietly = () => {
+    try {
+      server.disconnect();
+    } catch {
+      /* уже разорвано */
+    }
+  };
+  try {
+    let svc: BtService | null = null;
+    for (const s of [0xae30, 0xaf30]) {
+      try {
+        svc = await server.getPrimaryService(s);
+        break;
+      } catch {
+        /* сервиса нет — пробуем следующий */
+      }
+    }
+    if (!svc) {
+      log?.(`${stamp()} · ae30/af30 нет — семейство cat (серийные профили ab00/ff00/ae00…)`);
+      closeQuietly();
+      return MX_DETECT_NO_SESSION;
+    }
+    let tx: BtCharacteristic | null = null;
+    try {
+      tx = await svc.getCharacteristic(0xae01);
+    } catch {
+      tx = null;
+    }
+    if (!tx || !(tx.properties.write || tx.properties.writeWithoutResponse)) {
+      log?.(`${stamp()} · ae01 (write) не найден — семейство cat`);
+      closeQuietly();
+      return MX_DETECT_NO_SESSION;
+    }
+    let rx: BtCharacteristic | null = null;
+    try {
+      rx = await svc.getCharacteristic(0xae02);
+    } catch {
+      rx = null;
+    }
+    if (!rx) {
+      // MXW01-драйверу обязателен канал статуса ae02 — без него путь MXW01
+      // невозможен в принципе, а cat-транспорт работает и без notify:
+      // тёплую сессию с tx передаём, rx = null (v1.0.67)
+      log?.(`${stamp()} · ae02 (notify) не найден — семейство cat (сессия передана без notify)`);
+      return {
+        family: "cat",
+        server,
+        serviceUuid: svc.uuid,
+        tx,
+        rx: null,
+      };
+    }
+    let answer: Uint8Array | null = null;
+    const onNotify = (ev: Event) => {
+      if (answer) return;
+      const dv = (ev.target as { value?: DataView } | null)?.value;
+      if (!dv || dv.byteLength < 2) return;
+      answer = new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength);
+    };
+    let subscribed = false;
+    try {
+      rx.addEventListener("characteristicvaluechanged", onNotify);
+      await rx.startNotifications();
+      subscribed = true;
+    } catch {
+      subscribed = false;
+    }
+    try {
+      if (subscribed) {
+        const t0 = Date.now();
+        try {
+          await btWrite(tx, MXW01_PROBE);
+          log?.(`${stamp()} → зонд MXW01 (22 21 a1 …)`);
+        } catch {
+          log?.(`${stamp()} ! зонд MXW01 не записался`);
+        }
+        await sleep(150);
+        try {
+          await btWrite(tx, CAT_PROBE);
+          log?.(`${stamp()} → зонд cat (51 78 a3 …)`);
+        } catch {
+          log?.(`${stamp()} ! зонд cat не записался`);
+        }
+        while (!answer && Date.now() - t0 < 1200) await sleep(30);
+      }
+      if (answer) {
+        const a = answer as Uint8Array;
+        const family: MxGattFamily = a[0] === 0x51 && a[1] === 0x78 ? "cat" : "mxw01";
+        log?.(
+          `${stamp()} ✓ ответ на зонд: ${Array.from(a.subarray(0, Math.min(a.length, 6)))
+            .map((b) => b.toString(16).padStart(2, "0"))
+            .join(" ")} — семейство ${family === "cat" ? "cat (MX10 и родня)" : "MXW01"}`
+        );
+        return { family, server, serviceUuid: svc.uuid, tx, rx };
+      }
+      // Тишина на статус-зонд MXW01: живой MXW01 отвечает всегда, значит
+      // перед нами «котиковый» (или неработающий MXW01 — cat-путь честнее)
+      log?.(`${stamp()} · тишина на зонды — семейство cat`);
+      return { family: "cat", server, serviceUuid: svc.uuid, tx, rx };
+    } finally {
+      // v1.0.67: свою подписку на ae02 снимаем, НО GATT-сессию сохраняем —
+      // транспорт получает готовые server/tx/rx без переподключения
+      try {
+        rx.removeEventListener("characteristicvaluechanged", onNotify);
+        if (subscribed) await rx.stopNotifications();
+      } catch {
+        /* подписка детекта снята — не критично */
+      }
+    }
+  } catch (e) {
+    // Неожиданная ошибка GATT-обхода: сессию закрываем — транспорт
+    // подключится сам с нуля (старое поведение)
+    closeQuietly();
+    return MX_DETECT_NO_SESSION;
+  }
+}
+
+/**
+ * Упрощённая обёртка (старое поведение v1.0.66): определить семейство и
+ * закрыть GATT-сессию за собой. Осталась для совместимости (тесты,
+ * диагностика); объединённая кнопка использует detectMxGattFamilyEx —
+ * тёплую передачу сессии cat-транспорту.
+ */
+export async function detectMxGattFamily(device: BtDevice, log?: HprtLogFn): Promise<MxGattFamily> {
+  const res = await detectMxGattFamilyEx(device, log);
+  if (res.server) {
+    try {
+      res.server.disconnect();
+    } catch {
+      /* уже разорвано */
+    }
+  }
+  return res.family;
+}

@@ -80,10 +80,7 @@ export const en: Record<string, string> = {
   "pc.canvasUnavailable": "Print canvas is unavailable",
   "pc.sending": "Sending to printer…",
   "pc.done": "Printing finished",
-  "pc.maybeCatHint": "The printer did not answer MXW01 commands (status timeout). This looks like an MX10/GB03 or another “cat” printer — switch the printer type to “MX10 (cat)” and reconnect.",
-  "pc.maybeCatBanner": "This looks like a “cat” printer (MX10, GB03 and siblings) — it speaks a different protocol. Switch the printer type to “MX10 (cat)” and reconnect.",
-  "pc.maybeCatSwitch": "Switch to MX10 (cat)",
-  "pc.maybeCatClose": "Hide the hint",
+  "pc.maybeCatHint": "The printer did not answer MXW01 commands (status timeout). This looks like an MX10/GB03 or another “cat” printer — reconnect it with the Bluetooth button: it detects the protocol automatically.",
 
   // --- warning for browsers without Web Bluetooth ---
   "ble.title": "Browser not supported",
@@ -352,7 +349,7 @@ export const en: Record<string, string> = {
   "dock.transportAria": "Print transport",
   "dock.typeAria": "Printer type",
   "dock.typeBle": "Bluetooth",
-  "dock.typeBleDesc": "MXW01 label printer",
+  "dock.typeBleDesc": "MXW01 and the whole MX series (MX10…) — protocol auto-detected",
   "dock.typeUsb": "POS-USB (ESC/POS)",
   "dock.typeUsbDesc": "receipt thermal printer",
   "dock.ble": "Bluetooth",
@@ -382,12 +379,8 @@ export const en: Record<string, string> = {
   "usb.speedAria": "TSPL print speed, 1–6 (lower is better quality)",
   "usb.density": "Density",
   "usb.densityAria": "TSPL print density (darkness), 0–15 (higher is darker)",
-  "usb.dpi": "Print resolution (DPI)",
-  "usb.dotsMm": "dots/mm",
-  "usb.headDots": "Head",
+  /* - v1.0.68: usb.dpi/dotsMm/headDots/dpiHint moved to the admin panel - */
   "usb.mm": "mm",
-  "usb.dpiHint":
-    "Print head resolution. 203 dpi is the MXW01 / Gprinter BP21 standard (8 dots/mm). 300/600 dpi — only for printers with such a head: TSPL label rasterization adapts. POS print width is capped at 54 mm (432 dots at 203 dpi): wider labels and 576/640 paper are clipped to the head. BLE (MXW01) density math stays as before.",
   "usb.gap": "Gap",
   "usb.gapAria": "Gap between labels, mm",
   "usb.media": "Media",
@@ -742,13 +735,11 @@ export const en: Record<string, string> = {
   "unit.m": "m",
   "unit.cm": "cm",
 
-  // --- settings: USB printing ---
-  "set.printUsbTitle": "USB printing",
-  "set.usbInvert": "Invert canvas colors",
-  "set.usbInvertOn": "On — a negative image is sent",
-  "set.usbInvertOff": "Off",
-  "set.usbInvertHint":
-    "If the printer outputs a negative (white text on black), turn this on — canvas colors are inverted before sending. Applies to USB printing: ESC/POS and TSPL. Printout is always left-aligned.",
+  // --- settings: critical print parameters (v1.0.68 — set in the admin panel) ---
+  "set.critTitle": "Critical print parameters",
+  "set.critLink": "Admin",
+  "set.critHint":
+    "MX speed/energy/feed, HPRT density/protocol/invert, POS DPI/invert are set by the site owner in the admin panel (/admin → Settings) and apply to all protocols. This is a read-only view of the current values.",
   // --- settings: experimental ---
   "set.experimentalTitle": "Experimental",
   "set.experimentalHint":
@@ -771,8 +762,6 @@ export const en: Record<string, string> = {
   // --- dock/diag: third transport — HPRT (BT labels, v1.0.55) ---
   "dock.typeHprt": "HPRT (BT labels)",
   "dock.typeHprtDesc": "T260LR labels over Bluetooth (TSPL)",
-  "dock.typeCat": "MX10 (cat)",
-  "dock.typeCatDesc": "MX10/MX*, GB03 and siblings over Bluetooth",
   "diag.hprtDriver": "Web Bluetooth (HprtBleTransport)",
   "diag.hprtTransport": "Web Bluetooth LE (GATT auto-profile)",
   "diag.hprtProfile": "GATT profile",
@@ -782,7 +771,7 @@ export const en: Record<string, string> = {
   "set.hprtMedia": "Media",
   "set.hprtDiagnostics": "Bluetooth diagnostics…",
   "set.hprtUsbHint": "USB-C on the T260LR is usually charging-only. If the printer shows up over cable, enable «POS support (Beta)» and try the POS-USB transport (TSPL, 384 dots).",
-  "set.catTitle": "MX10 (cat protocol)",
+  "set.catTitle": "MX series (cat protocol)",
   "set.catDiagnostics": "Bluetooth diagnostics…",
   "set.catHint": "MX10 and sibling budget printers (MX*, GB03, GB01…04, M01, LY…, X6, C9) speak the cat protocol — a port of the proven thermy: 0x51 0x78 frames, 384-dot lattice. Diagnostics reuses the HPRT raw console.",
 
@@ -793,10 +782,6 @@ export const en: Record<string, string> = {
   "hprt.labelSize": "Label size, mm",
   "hprt.labelSizeW": "Label width, mm",
   "hprt.labelSizeH": "Label height, mm",
-  "hprt.protocol": "Command language",
-  "hprt.density": "Density",
-  "hprt.invert": "Invert canvas",
-  "hprt.hq": "Crisp print",
   "hprt.err.cancelled": "Printer not selected",
   "hprt.err.connectFailed": "Failed to connect to the printer",
   "hprt.err.noProfile": "Printer connected, but no GATT print profile found — open «Bluetooth diagnostics»",
@@ -810,13 +795,24 @@ export const en: Record<string, string> = {
   "hprt.err.pause": "The printer paused data intake and did not resume — check paper and battery",
   "cat.unsupported": "Web Bluetooth is unavailable in this browser. You need Chrome, Edge, Opera or the beacio extension for Safari.",
   "cat.speed": "Print speed",
-  "cat.speedHint": "thermy: 35 (lower is sharper)",
   "cat.energy": "Energy",
-  "cat.energyHint": "thermy: 8000 (higher is darker)",
   "cat.extraFeed": "Extra feed, dots",
-  "cat.extraFeedHint": "thermy: 50 — pull the paper out after printing",
   "cat.err.cancelled": "No printer selected",
-  "cat.err.connectFailed": "Could not connect to the printer",
+  "cat.err.connectFailed": "Could not connect to the printer. Turn the printer off and on, then try again — if it still fails, wait a minute and retry (the printer may be busy with a previous session)",
+  /* --- v1.0.67: module registry (Settings → Modules) --- */
+  "mod.title": "Modules",
+  "mod.hint": "Disabling a module only hides its tabs, transports and settings — your data and the rest of the app are not affected. You can re-enable a module at any time.",
+  "mod.allDisabled": "All editor modules are disabled — enable them in Settings, section “Modules”.",
+  "mod.tape": "Tape",
+  "mod.tapeDesc": "tab: text, dividers, images, generators",
+  "mod.pricetag": "Pricetags",
+  "mod.pricetagDesc": "tab: pricetags and pricelists",
+  "mod.image": "Image",
+  "mod.imageDesc": "tab: image preparation and printing",
+  "mod.hprt": "HPRT (BT labels)",
+  "mod.hprtDesc": "HPRT Bluetooth label printer transport (TSPL)",
+  "mod.pos": "POS-USB (ESC/POS)",
+  "mod.posDesc": "receipt printers over USB (the “POS support (Beta)” switch must be on too)",
   "cat.err.noProfile": "Printer connected, but no print GATT profile found — open Bluetooth diagnostics",
   "cat.err.notConnected": "Printer is not connected",
   "cat.err.busy": "Printer is busy — wait for the current print",

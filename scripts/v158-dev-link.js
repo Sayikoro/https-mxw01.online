@@ -130,7 +130,10 @@ async function openSettings(page) {
 
   // 2. Версия
   const ver = await page.locator('[data-testid="app-version"]').innerText();
-  ok(ver.includes("1.0.64"), `в Настройках версия 1.0.64 (${ver.trim()})`);
+  /* Версия — из src/lib/printer/site.ts (APP_VERSION), не хардкод */
+  const siteTs = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "lib", "printer", "site.ts"), "utf8");
+  const appVer = (siteTs.match(/APP_VERSION\s*=\s*"([0-9.]+)"/) || [])[1] || "";
+  ok(ver.includes(appVer), `в Настройках версия v${appVer} (${ver.trim()})`);
 
   // 3. Телеметрия: page-хит ушёл на /admin/hit.php
   await page.waitForTimeout(1200);

@@ -97,8 +97,31 @@ const CAT_AE30_STUB = `
   const writeChar = {
     properties: { write: true, writeWithoutResponse: true, read: false, notify: false, indicate: false },
     uuid: "0000ae01-0000-1000-8000-00805f9b34fb",
-    writeValue: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
-    writeValueWithoutResponse: async (d) => { written.push(Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength))); },
+    /* Реальный «котиковый» отвечает на запрос состояния (51 78 a3 …):
+       детект объединённой кнопки и хвост задания получают кадр "готов".
+       Запись протоколируется как раньше. */
+    writeValue: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
+    writeValueWithoutResponse: async (d) => {
+      const arr = Array.from(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+      written.push(arr);
+      if (arr.length === 9 && arr[0] === 0x51 && arr[1] === 0x78 && arr[2] === 0xa3) {
+        const f = [0x51, 0x78, 0xa3, 0x01, 0x01, 0x00, 0x00, 0x00, 0xff];
+        const dv = new DataView(new ArrayBuffer(9));
+        f.forEach((v, i) => dv.setUint8(i, v));
+        const ev = { target: { value: dv } };
+        handlers.slice().forEach((h) => { try { h(ev); } catch {} });
+      }
+    },
   };
   const notifyChar = {
     properties: { write: false, writeWithoutResponse: false, read: false, notify: true, indicate: false },
@@ -120,7 +143,9 @@ const CAT_AE30_STUB = `
   };
   const server = {
     connected: true,
-    connect: async () => server,
+    /* Как настоящий GATT: connect() возвращает connected=true (детект
+       объединённой кнопки разрывает свою сессию до передачи устройства) */
+    connect: async () => { server.connected = true; return server; },
     disconnect: () => { server.connected = false; },
     getPrimaryService: async (uuid) => {
       if (num(uuid) === 0xae30) return service;
@@ -131,7 +156,7 @@ const CAT_AE30_STUB = `
   const device = {
     id: "cat-ae30", name: "MX10",
     addEventListener: () => {}, removeEventListener: () => {},
-    gatt: { connected: true, connect: () => Promise.resolve(server), disconnect: () => {} },
+    gatt: { connected: true, connect: () => { server.connected = true; return Promise.resolve(server); }, disconnect: () => {} },
   };
   try {
     Object.defineProperty(navigator, "bluetooth", {
@@ -140,6 +165,7 @@ const CAT_AE30_STUB = `
     });
   } catch {}
   window.__catWritten = () => written;
+  window.__handlersCount = () => handlers.length;
   window.__catEmitState = (kind) => {
     const frames = {
       pause:  [0x51, 0x78, 0xae, 0x01, 0x01, 0x00, 0x10, 0x70, 0xff],
@@ -179,7 +205,9 @@ const CAT_AE00_STUB = `
   };
   const server = {
     connected: true,
-    connect: async () => server,
+    /* Как настоящий GATT: connect() возвращает connected=true (детект
+       объединённой кнопки разрывает свою сессию до передачи устройства) */
+    connect: async () => { server.connected = true; return server; },
     disconnect: () => { server.connected = false; },
     getPrimaryService: async (uuid) => {
       if (num(uuid) === 0xae00) return service;
@@ -190,7 +218,7 @@ const CAT_AE00_STUB = `
   const device = {
     id: "cat-ae00", name: "MX10-AE00",
     addEventListener: () => {}, removeEventListener: () => {},
-    gatt: { connected: true, connect: () => Promise.resolve(server), disconnect: () => {} },
+    gatt: { connected: true, connect: () => { server.connected = true; return Promise.resolve(server); }, disconnect: () => {} },
   };
   try {
     Object.defineProperty(navigator, "bluetooth", {
@@ -202,10 +230,14 @@ const CAT_AE00_STUB = `
 })();
 `;
 
+/* v1.0.66: «MX10 (cat)» слился с Bluetooth — одна кнопка сама определяет
+   семейство по GATT-зондам (стаб отвечает на cat-зонд → оранжевый чип) */
 async function switchToCatAndConnect(page) {
-  await page.locator('[data-testid="transport-select"]').click();
-  await page.locator('[data-testid="transport-cat"]').click();
-  await page.locator('[data-testid="cat-connect"]').click();
+  await page.waitForFunction(() => {
+    const b = document.querySelector('[data-testid="ble-connect"]');
+    return b && !b.disabled;
+  }, { timeout: 15000 });
+  await page.locator('[data-testid="ble-connect"]').click();
   await page.waitForFunction(
     () => document.querySelectorAll("header span.bg-orange-600").length === 1,
     { timeout: 15000 }
@@ -248,7 +280,9 @@ function flatTail(written) {
     await page.waitForFunction(
       (tail) => {
         const w = window.__catWritten ? window.__catWritten() : [];
-        if (!w.length) return false;
+        // >2 записей: первые две — зонды детекта объединённой кнопки (второй
+        // зонд байт-в-байт равен хвосту задания), само задание ещё не шло
+        if (w.length <= 2) return false;
         const last = w.flat().slice(-9).map((b) => b.toString(16).padStart(2, "0")).join(" ");
         return last === tail;
       },
@@ -279,7 +313,7 @@ function flatTail(written) {
     });
     await page.waitForTimeout(700);
     const body = await page.evaluate(() => document.body.innerText);
-    ok(/AE30 \(cat MX10/.test(body), "A: в журнале диагностики профиль AE30 (cat MX10)");
+    ok(/AE30 \(cat/.test(body), "A: в журнале диагностики профиль AE30 (cat; v1.0.67 — warm или полный)");
     ok(/паузу|пауза/.test(body), "A: в журнале отражена пауза подачи");
     ok(/снята|продолжаем/.test(body), "A: в журнале отражено возобновление");
 
@@ -314,8 +348,13 @@ function flatTail(written) {
       return els.map((e) => e.textContent || "").join(" | ");
     });
     ok(/бумаг|out of paper/i.test(toastText), `B: тост честно про бумагу («${toastText.slice(0, 80)}»)`);
-    const bytes = await page.evaluate(() => window.__catWritten().flat().length);
-    ok(bytes === 0, `B: при отсутствии бумаги задание не отправлялось (${bytes} Б)`);
+    const probe = await page.evaluate(() => {
+      const w = window.__catWritten();
+      // 2 записи = только зонды детекта объединённой кнопки (9+9 Б), задание не шло
+      return { n: w.length, bytes: w.flat().length };
+    });
+    ok(probe.n <= 2 && probe.bytes <= 18,
+      `B: при отсутствии бумаги задание не отправлялось (${probe.n} записей / ${probe.bytes} Б, из них зонды — 2/18)`);
 
     await closeAllDialogs(page);
     await ctx.close();

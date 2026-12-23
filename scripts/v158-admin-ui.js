@@ -1,16 +1,18 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 /**
- * Playwright v1.0.58 — UI админки /admin в браузере (живой дашборд).
+ * Playwright — UI админки /admin в браузере (накопительная статистика).
  * Запуск: bash-стенд в scripts/v158-admin-ui.sh поднимает сайт+хиты,
  * затем: node scripts/v158-admin-ui.js
  *
- * Кейсы:
+ * Кейсы (v1.0.68+: дашборд БЕЗ реального времени — статистика копится по дням):
  *   1. Первый запуск → создание пароля → дашборд;
- *   2. KPI ожили: «сейчас на сайте» > 0, просмотры сегодня > 0 (твин отработал);
- *   3. SVG-графики нарисованы (rect-ы в часах и за 30 дней, линия polyline);
- *   4. Лента визитов заполнена, топ-строки есть;
- *   5. Повторный опрос API живёт (fetch 5 с) — счётчик «обновлено» тикает;
- *   6. Нет pageerror.
+ *   2. KPI отрисованы СЕРВЕРОМ сразу (просмотры сегодня > 0, без ожидания fetch);
+ *   3. SVG-графики нарисованы сервером (столбцы часов + 30 дней, линия);
+ *   4. Топ-строки есть; лента live, спарклайн и «сейчас на сайте» УБРАНЫ;
+ *   5. Живого опроса нет (setInterval отсутствует), строка «Статистика
+ *      собирается по дням» с кнопкой «Обновить» на месте;
+ *   6. Шапка без скролла: на 360px вкладки влезают (nav.tabs не переполняется);
+ *   7. Настройки на месте, пароль маскирован; 8. Нет pageerror.
  */
 const { chromium } = require("playwright");
 const path = require("path");
@@ -38,47 +40,60 @@ function ok(cond, msg) {
   await page.fill('input[name="password"]', "adminpass99");
   await page.fill('input[name="password2"]', "adminpass99");
   await page.click('button[type="submit"]');
-  await page.waitForSelector("#v-vt", { timeout: 10000 });
+  await page.waitForSelector(".kpis", { timeout: 10000 });
   ok(true, "пароль создан — открылся дашборд");
 
-  // 2. KPI ожили (первый poll)
-  await page.waitForFunction(() => {
-    const vt = document.querySelector("#v-vt");
-    const live = document.querySelector("#v-live");
-    return vt && live && Number(vt.textContent.replace(/\D/g, "")) > 0 && Number(live.textContent) > 0;
-  }, { timeout: 12000 });
-  const vt = await page.locator("#v-vt").innerText();
-  const live = await page.locator("#v-live").innerText();
-  ok(Number(vt.replace(/\D/g, "")) > 0, `просмотры сегодня посчитаны (${vt})`);
-  ok(Number(live) > 0, `«сейчас на сайте» > 0 (${live})`);
+  // 2. KPI отрисованы сервером (значения уже в HTML, ничего не ждём)
+  const vt = await page.locator(".kpis .kpi").filter({ hasText: "Просмотры сегодня" }).locator(".v").innerText();
+  ok(Number(vt.replace(/\D/g, "")) > 0, `просмотры сегодня посчитаны сервером (${vt})`);
+  const vy = await page.locator(".kpis .kpi").filter({ hasText: "Просмотры вчера" }).count();
+  ok(vy === 1, "KPI «Просмотры вчера» на месте");
+  const tot = await page.locator(".kpis .kpi").filter({ hasText: "Просмотры всего" }).locator(".sub").innerText();
+  ok(/копится/.test(tot), `«Просмотры всего» помечен как накопительный (${tot})`);
 
-  // 3. Графики
-  const rectsH = await page.locator("#ch-hours rect").count();
-  const rectsD = await page.locator("#ch-days rect").count();
-  const line = await page.locator("#ch-days polyline").count();
-  const spark = await page.locator("#ch-spark rect").count();
+  // 3. Графики (серверный SVG)
+  const rectsH = await page.locator("svg[aria-label='Просмотры по часам'] rect").count();
+  const rectsD = await page.locator("svg[aria-label='Просмотры и посетители за 30 дней'] rect").count();
+  const line = await page.locator("svg polyline").count();
   ok(rectsH === 24, `часовой график: 24 столбца (${rectsH})`);
   ok(rectsD === 30 && line === 1, `30-дневный график: 30 столбцов + линия (${rectsD}/${line})`);
-  ok(spark === 30, `спарклайн: 30 столбцов (${spark})`);
 
-  // 4. Лента и топы
-  const feedRows = await page.locator("#feed .frow").count();
-  ok(feedRows > 0, `лента визитов заполнена (${feedRows} строк)`);
-  const topRows = await page.locator("#t-pages .trow").count();
-  ok(topRows > 0, `топ страниц заполнен (${topRows} строк)`);
-  const tagText = await page.locator("#feed .tag").first().innerText();
-  ok(/просмотр|пинг/.test(tagText), `тип события в ленте (${tagText})`);
+  // 4. Топы есть; live-элементы убраны
+  const topRows = await page.locator(".trow").count();
+  ok(topRows > 0, `топ-строки заполнены (${topRows})`);
+  const gone = await page.evaluate(() => ({
+    feed: !!document.querySelector("#feed"),
+    spark: !!document.querySelector("#ch-spark"),
+    live: document.body.innerHTML.includes("Сейчас на сайте"),
+    lenta: document.body.innerHTML.includes("Лента визитов"),
+  }));
+  ok(!gone.feed && !gone.spark && !gone.live && !gone.lenta, "лента live, спарклайн и «сейчас на сайте» убраны");
 
-  // 5. Живой опрос: «обновлено» тикает
-  const t1 = await page.locator("#upd").innerText();
-  await page.waitForTimeout(5600);
-  const t2 = await page.locator("#upd").innerText();
-  ok(t1 !== t2 && /обновлено/.test(t2), `опрос живёт (${t1} → ${t2})`);
+  // 5. Живого опроса нет, накопительная строка есть
+  const html = await page.content();
+  ok(!html.includes("setInterval") && !html.includes("api=stats"), "живого опроса нет (нет setInterval/api=stats)");
+  const dashline = await page.locator(".dashline").innerText();
+  ok(/Статистика собирается по дням и просто копится/.test(dashline) && /Обновить/.test(dashline), "строка «Статистика собирается по дням» с кнопкой «Обновить»");
 
-  // 6. Настройки на месте, пароль маскирован
+  // 6. Шапка без скролла на узком экране (проверка бага «скролл в шапке меню»)
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.goto(BASE + "/admin/?tab=dash", { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(400);
+  const nav = await page.evaluate(() => {
+    const n = document.querySelector("nav.tabs");
+    return { over: n.scrollWidth - n.clientWidth, hdr: document.querySelector("header.top").scrollWidth - document.querySelector("header.top").clientWidth };
+  });
+  ok(nav.over <= 0 && nav.hdr <= 0, `вкладки влезают на 360px без скролла (navOver=${nav.over}, hdrOver=${nav.hdr})`);
+  await page.screenshot({ path: path.join(WORK, "v158-admin-mobile-dash.png"), fullPage: false });
+
+  // 7. Настройки на месте, пароль маскирован
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(BASE + "/admin/?tab=settings", { waitUntil: "domcontentloaded" });
   const masked = await page.locator("text=•••••••• — хранится только хеш").count();
   ok(masked >= 1, "пароль в настройках маскирован точками");
 
+  await page.goto(BASE + "/admin/?tab=dash", { waitUntil: "domcontentloaded" });
+  await page.waitForTimeout(300);
   await page.screenshot({ path: path.join(WORK, "v158-admin-ui.png"), fullPage: true });
   await browser.close();
 

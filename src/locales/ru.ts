@@ -82,10 +82,7 @@ export const ru: Record<string, string> = {
   "pc.canvasUnavailable": "Холст печати недоступен",
   "pc.sending": "Отправка на печать…",
   "pc.done": "Печать завершена",
-  "pc.maybeCatHint": "Принтер не ответил на команды MXW01 (таймаут статуса). Похоже, это MX10/GB03 или родственный «котиковый» принтер — выберите тип «MX10 (cat)» и подключитесь заново.",
-  "pc.maybeCatBanner": "Похоже, это «котиковый» принтер (MX10, GB03 и родственные) — он говорит на другом протоколе. Переключите тип принтера на «MX10 (cat)» и подключитесь снова.",
-  "pc.maybeCatSwitch": "Переключиться на MX10 (cat)",
-  "pc.maybeCatClose": "Скрыть подсказку",
+  "pc.maybeCatHint": "Принтер не ответил на команды MXW01 (таймаут статуса). Похоже, это MX10/GB03 или родственный «котиковый» принтер — подключите его ещё раз кнопкой Bluetooth: она сама определит протокол.",
 
   // --- предупреждение о браузере без Web Bluetooth ---
   "ble.title": "Браузер не поддерживается",
@@ -354,7 +351,7 @@ export const ru: Record<string, string> = {
   "dock.transportAria": "Транспорт печати",
   "dock.typeAria": "Тип принтера",
   "dock.typeBle": "Bluetooth",
-  "dock.typeBleDesc": "принтер этикеток MXW01",
+  "dock.typeBleDesc": "MXW01 и вся MX-серия (MX10 и родня) — протокол определится сам",
   "dock.typeUsb": "POS-USB (ESC/POS)",
   "dock.typeUsbDesc": "кассовый термо-принтер",
   "dock.ble": "Bluetooth",
@@ -384,12 +381,8 @@ export const ru: Record<string, string> = {
   "usb.speedAria": "Скорость печати TSPL, 1–6 (меньше — качественнее)",
   "usb.density": "Плотность",
   "usb.densityAria": "Плотность (яркость) печати TSPL, 0–15 (больше — темнее)",
-  "usb.dpi": "Разрешение печати (DPI)",
-  "usb.dotsMm": "точек/мм",
-  "usb.headDots": "Головка",
+  /* - v1.0.68: usb.dpi/dotsMm/headDots/dpiHint переехали в админку - */
   "usb.mm": "мм",
-  "usb.dpiHint":
-    "Разрешение печатающей головки. 203 dpi — стандарт MXW01 и Gprinter BP21 (8 точек/мм). 300/600 dpi — только для принтеров с такой головкой: растеризация этикеток TSPL подстроится. Печатная ширина POS — не больше 54 мм (432 точки при 203 dpi): этикетка шире головки и бумага 576/640 ужимаются до головки. Печать по BLE (MXW01) плотность считает по-прежнему.",
   "usb.gap": "Зазор",
   "usb.gapAria": "Зазор между этикетками, мм",
   "usb.media": "Носитель",
@@ -744,13 +737,11 @@ export const ru: Record<string, string> = {
   "unit.m": "м",
   "unit.cm": "см",
 
-  // --- настройки: печать по USB ---
-  "set.printUsbTitle": "Печать по USB",
-  "set.usbInvert": "Инверсия цветов канваса",
-  "set.usbInvertOn": "Включена — на принтер уходит негатив",
-  "set.usbInvertOff": "Выключена",
-  "set.usbInvertHint":
-    "Если принтер печатает негатив (текст белым по чёрному), включите — цвета холста инвертируются перед отправкой. Действует на USB-печать: ESC/POS и TSPL. Выравнивание печати — всегда по левому краю.",
+  // --- настройки: критические параметры печати (v1.0.68 — задаются в админке) ---
+  "set.critTitle": "Критические параметры печати",
+  "set.critLink": "Админка",
+  "set.critHint":
+    "Скорость/энергия/прогон MX-серии, плотность/протокол/инверсия HPRT, DPI/инверсия POS задаются владельцем сайта в админке (/admin → Настройки) и применяются ко всем протоколам. Здесь — только текущие значения.",
   // --- settings: experimental ---
   "set.experimentalTitle": "Экспериментально",
   "set.experimentalHint":
@@ -773,17 +764,26 @@ export const ru: Record<string, string> = {
   // --- dock/diag: третий транспорт — HPRT (BT-этикетки, v1.0.55) ---
   "dock.typeHprt": "HPRT (BT-этикетки)",
   "dock.typeHprtDesc": "этикетки T260LR по Bluetooth (TSPL)",
-  "dock.typeCat": "MX10 (cat)",
-  "dock.typeCatDesc": "MX10/MX*, GB03 и родственные по Bluetooth",
   "cat.unsupported": "Web Bluetooth недоступен в этом браузере. Нужен Chrome, Edge, Opera или расширение beacio для Safari.",
   "cat.speed": "Скорость печати",
-  "cat.speedHint": "thermy: 35 (меньше — качественнее)",
   "cat.energy": "Энергия",
-  "cat.energyHint": "thermy: 8000 (больше — темнее)",
   "cat.extraFeed": "Прогон в конце, точек",
-  "cat.extraFeedHint": "thermy: 50 — вытянуть ленту после печати",
   "cat.err.cancelled": "Принтер не выбран",
-  "cat.err.connectFailed": "Не удалось подключиться к принтеру",
+  "cat.err.connectFailed": "Не удалось подключиться к принтеру. Выключите и включите принтер и попробуйте ещё раз — если не помогает, попробуйте ещё раз через минуту (принтер занят прошлой сессией)",
+  /* --- v1.0.67: модульный реестр (Настройки → Модули) --- */
+  "mod.title": "Модули",
+  "mod.hint": "Отключённый модуль скрывает только свои вкладки, транспорты и настройки — данные и остальная работа не затрагиваются. Модуль можно вернуть в любой момент.",
+  "mod.allDisabled": "Все модули редактора отключены — включите их в Настройках, раздел «Модули».",
+  "mod.tape": "Лента",
+  "mod.tapeDesc": "вкладка: текст, разделители, картинки, генераторы",
+  "mod.pricetag": "Ценник",
+  "mod.pricetagDesc": "вкладка: ценники и списки ценников",
+  "mod.image": "Изображение",
+  "mod.imageDesc": "вкладка: подготовка и печать картинок",
+  "mod.hprt": "HPRT (BT-этикетки)",
+  "mod.hprtDesc": "транспорт Bluetooth-этикеточников HPRT (TSPL)",
+  "mod.pos": "POS-USB (ESC/POS)",
+  "mod.posDesc": "кассовые принтеры по USB (нужен и свитч «Поддержка POS (Beta)»)",
   "cat.err.noProfile": "Принтер подключён, но GATT-профиль печати не найден — откройте «Диагностику Bluetooth»",
   "cat.err.notConnected": "Принтер не подключён",
   "cat.err.busy": "Принтер занят — дождитесь окончания печати",
@@ -802,7 +802,7 @@ export const ru: Record<string, string> = {
   "set.hprtMedia": "Носитель",
   "set.hprtDiagnostics": "Диагностика Bluetooth…",
   "set.hprtUsbHint": "USB-C у T260LR обычно только для зарядки. Если принтер виден по кабелю — включите «Поддержка POS (Beta)» и попробуйте транспорт POS-USB (TSPL, ширина 384).",
-  "set.catTitle": "MX10 (cat-протокол)",
+  "set.catTitle": "MX-серия (cat-протокол)",
   "set.catDiagnostics": "Диагностика Bluetooth…",
   "set.catHint": "MX10 и родственные дешёвые принтеры (MX*, GB03, GB01…04, M01, LY…, X6, C9) печатают cat-протоколом — порт проверенного thermy: кадры 51 78, решётка 384 точки. Диагностика — та же raw-консоль, что у HPRT.",
 
@@ -813,10 +813,6 @@ export const ru: Record<string, string> = {
   "hprt.labelSize": "Размер этикетки, мм",
   "hprt.labelSizeW": "Ширина этикетки, мм",
   "hprt.labelSizeH": "Высота этикетки, мм",
-  "hprt.protocol": "Язык команд",
-  "hprt.density": "Плотность",
-  "hprt.invert": "Инверсия канваса",
-  "hprt.hq": "Чёткая печать",
   "hprt.err.cancelled": "Принтер не выбран",
   "hprt.err.connectFailed": "Не удалось подключиться к принтеру",
   "hprt.err.noProfile": "Принтер подключён, но GATT-профиль печати не найден — откройте «Диагностику Bluetooth»",
