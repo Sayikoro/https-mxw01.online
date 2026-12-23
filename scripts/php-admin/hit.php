@@ -147,12 +147,16 @@ if (!preg_match('/^[0-9a-f]{8,32}$/', $vid)) {
     $vid = substr(hash_hmac('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''), salt()), 0, 12);
 }
 
-/* - простой лимит частоты: ≤ 40 событий/мин на vid (страница + пинги сильно меньше) - */
+/* - простой лимит частоты: ≤ 40 событий/мин на vid (страница + пинги сильно
+   меньше); и ≤ 400 РАЗНЫХ vid за минуту (аудит v1.0.69: без капа флуд
+   случайными vid раздувает rl.json и амплифицирует I/O — каждый хит
+   перечитывает и перезаписывает весь файл) - */
 $rl = is_file(RLFILE) ? (json_decode((string)@file_get_contents(RLFILE), true) ?: []) : [];
 $minute = gmdate('YmdHi');
 if (($rl['m'] ?? '') !== $minute) $rl = ['m' => $minute, 'c' => []];
 $n = (int)($rl['c'][$vid] ?? 0);
 if ($n >= 40) exit; /* тихо дропаем спам */
+if (!isset($rl['c'][$vid]) && count($rl['c']) >= 400) exit;
 $rl['c'][$vid] = $n + 1;
 @file_put_contents(RLFILE, json_encode($rl), LOCK_EX);
 

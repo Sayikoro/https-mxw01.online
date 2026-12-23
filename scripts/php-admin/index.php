@@ -53,6 +53,7 @@
  */
 declare(strict_types=1);
 error_reporting(E_ALL & ~E_DEPRECATED);
+ini_set('display_errors', '0'); /* - ошибки не в HTML/JSON ответе — только в лог хостинга (аудит v1.0.69) - */
 
 /* ------------------- константы ------------------- */
 
@@ -69,7 +70,7 @@ define('LOCK_SECONDS', 900);       /* блокировка подбора, се�
 define('DEFAULT_TZ', 'Asia/Sakhalin');
 
 /* Версия ЭТОГО файла (показывается на вкладке «Обновление»; по ней сравнивается релиз) */
-define('ADMIN_VERSION', '1.0.69');
+define('ADMIN_VERSION', '1.0.70');
 /* База GitHub API; переопределяется только в тестах (MXW01_GH_API). */
 define('GH_API', rtrim((string)(getenv('MXW01_GH_API') ?: 'https://api.github.com'), '/'));
 /* Веб-хостинг GitHub: 302-редирект релиза и raw-ссылки дерева тега.
@@ -185,6 +186,11 @@ function flash_take(): ?array {
     return $f;
 }
 
+/** Сообщение об ошибке без внутренних путей сервера (ROOT → «корень сайта/») */
+function safe_err(string $msg): string {
+    return str_replace(ROOT . '/', '', $msg);
+}
+
 function redirect(string $to = './'): void { header('Location: ' . $to); exit; }
 
 /** Маскирование секрета: видно максимум 2+2 крайних символа */
@@ -270,8 +276,14 @@ function lock_wait(): int {
     $k = ip_hash();
     $l = load_lock();
     $now = time();
+    /* - чистим протухшее ПОЛНОСТЬЮ: и истекшие блокировки, и остывшие
+         счётчики попыток (раньше записи с f>0 жили в lock.php вечно —
+         файл рос бесконечно; находка аудита v1.0.69) - */
     foreach ($l as $kk => $v) {
-        if ((int)($v['u'] ?? 0) + LOCK_SECONDS < $now && (int)($v['f'] ?? 0) === 0) unset($l[$kk]);
+        $u = (int)($v['u'] ?? 0);
+        $a = (int)($v['a'] ?? $u);
+        if ($u > 0 && $now >= $u + LOCK_SECONDS) unset($l[$kk]);
+        elseif ($u === 0 && $a + 86400 < $now) unset($l[$kk]);
     }
     $u = (int)($l[$k]['u'] ?? 0);
     if ($u > 0 && $now < $u + LOCK_SECONDS) { save_lock($l); return $u + LOCK_SECONDS - $now; }
@@ -283,8 +295,8 @@ function lock_fail(): void {
     $k = ip_hash();
     $l = load_lock();
     $f = (int)($l[$k]['f'] ?? 0) + 1;
-    if ($f >= MAX_FAILS) { $l[$k] = ['f' => 0, 'u' => time()]; audit('lock', 'IP ' . $k . ': ' . MAX_FAILS . ' неудачных входов'); }
-    else { $l[$k] = ['f' => $f, 'u' => 0]; }
+    if ($f >= MAX_FAILS) { $l[$k] = ['f' => 0, 'u' => time(), 'a' => time()]; audit('lock', 'IP ' . $k . ': ' . MAX_FAILS . ' неудачных входов'); }
+    else { $l[$k] = ['f' => $f, 'u' => 0, 'a' => time()]; }
     save_lock($l);
 }
 
@@ -1245,7 +1257,12 @@ header('X-Robots-Tag: noindex, nofollow');
 header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'");
 
 session_name('mxw01adm');
-session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'lifetime' => 0, 'path' => '/']);
+/* - secure: cookie сессии не уходит по открытому HTTP (сайт живёт на HTTPS;
+   за reverse-proxy HTTPS распознаётся по X-Forwarded-Proto; находка аудита v1.0.69) - */
+$sec = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+ini_set('session.use_strict_mode', '1');
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'lifetime' => 0, 'path' => '/', 'secure' => $sec]);
 session_start();
 
 ensure_dirs();
@@ -1428,7 +1445,7 @@ if (is_authed()) {
                 }
             } catch (Throwable $ex) {
                 unset($_SESSION['gitrel']);
-                flash('err', $ex->getMessage());
+                flash('err', safe_err($ex->getMessage()));
                 audit('git_check_fail', $ex->getMessage());
             }
             redirect('./?tab=update');
@@ -1439,7 +1456,7 @@ if (is_authed()) {
             try {
                 flash('ok', admin_git_update());
             } catch (Throwable $ex) {
-                flash('err', $ex->getMessage());
+                flash('err', safe_err($ex->getMessage()));
                 audit('git_update_fail', $ex->getMessage());
             }
             redirect('./?tab=update');
@@ -1450,7 +1467,7 @@ if (is_authed()) {
             try {
                 flash('ok', admin_site_update(!empty($_POST['with_upd'])));
             } catch (Throwable $ex) {
-                flash('err', $ex->getMessage());
+                flash('err', safe_err($ex->getMessage()));
                 audit('site_update_fail', $ex->getMessage());
             }
             redirect('./?tab=update');
@@ -1815,8 +1832,8 @@ $siteBackups = is_dir(BACKUPS) ? array_reverse(glob(BACKUPS . '/site-backup-*.zi
             <input class="num" type="number" name="catSpeed" min="1" max="127" value="<?= (int)$pp['catSpeed'] ?>" required>
           </div>
           <div class="prow">
-            <div class="pl"><div class="pt">Энергия</div><div class="pd">плотность прогрева головки; больше — темнее (24000 — заводской баланс)</div></div>
-            <input class="num" type="number" name="catEnergy" min="1000" max="15000" step="250" value="<?= (int)$pp['catEnergy'] ?>" required>
+            <div class="pl"><div class="pt">Энергия</div><div class="pd">плотность прогрева головки; больше — темнее (24000 — заводской баланс; диапазон 1000…65535)</div></div>
+            <input class="num" type="number" name="catEnergy" min="1000" max="65535" step="250" value="<?= (int)$pp['catEnergy'] ?>" required>
           </div>
           <div class="prow">
             <div class="pl"><div class="pt">Прогон после печати</div><div class="pd">доп. протяжка в точках, чтобы этикетка вышла из механизма</div></div>

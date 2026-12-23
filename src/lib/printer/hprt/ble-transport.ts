@@ -70,6 +70,7 @@ interface BtDevice {
   name?: string | null;
   gatt?: BtServer;
   addEventListener(type: "gattserverdisconnected", listener: () => void): void;
+  removeEventListener(type: "gattserverdisconnected", listener: () => void): void;
 }
 
 /* - v1.0.66: экспортируется для объединённой BLE-кнопки (pickBleDevice →
@@ -320,6 +321,10 @@ export class HprtBleTransport {
   private catStateAt = 0;
   /** Вызывается при каждом кадре состояния 51 78 … 01 (журнал/diagnostics) */
   onCatState: HprtCatStateFn | null = null;
+  /** Слушатель обрыва ТЕКУЩЕГО устройства: снимается перед новым connect
+   *  (аудит v1.0.69: без снятия на одном устройстве копились дубли) */
+  private disconnectListener: (() => void) | null = null;
+  private listenerDevice: BtDevice | null = null;
 
   isConnected(): boolean {
     return !!this.server?.connected && !!this.writeChar;
@@ -347,8 +352,10 @@ export class HprtBleTransport {
    */
   async connect(log?: HprtLogFn, preset?: BtDevice, warm?: MxWarmSession | null): Promise<string> {
     const bt = (navigator as unknown as BtNavigator).bluetooth;
-    /* Тёплая сессия валидна, если сервер ещё подключён и write-канал есть */
-    const useWarm = !!(warm && warm.server?.connected && warm.tx);
+    /* Тёплая сессия валидна, если есть И preset, И живой сервер с write-каналом
+     * (аудит v1.0.69: раньше preset не проверялся — device = preset! мог быть
+     * undefined при warm без устройства) */
+    const useWarm = !!(preset && warm && warm.server?.connected && warm.tx);
     if (!preset && !useWarm && (!bt || typeof bt.requestDevice !== "function"))
       throw new HprtBleError("noApi");
     let device: BtDevice;
@@ -405,7 +412,18 @@ export class HprtBleTransport {
       found = await this.detectProfile(server, log);
     }
     this.device = device;
-    device.addEventListener("gattserverdisconnected", () => {
+    /* - слушатель обрыва: один на устройство (аудит v1.0.69: повторные
+         connect() к тому же device навешивали дубли — обработчик
+         вызывался N раз на один разрыв) - */
+    if (this.listenerDevice && this.disconnectListener) {
+      try {
+        this.listenerDevice.removeEventListener("gattserverdisconnected", this.disconnectListener);
+      } catch {
+        /* стабы тестов без removeEventListener — не критично */
+      }
+    }
+    this.listenerDevice = device;
+    this.disconnectListener = () => {
       // Обрыв (принтер выключили, ушёл из радиуса): сбрасываем состояние —
       // контекст по onDisconnected вернёт статус «disconnected»
       this.server = null;
@@ -413,7 +431,8 @@ export class HprtBleTransport {
       this.profile = null;
       this.catState = null;
       this.onDisconnected?.();
-    });
+    };
+    device.addEventListener("gattserverdisconnected", this.disconnectListener);
     this.server = server;
     this.writeChar = found.char;
     this.profile = found.info;
@@ -543,6 +562,15 @@ export class HprtBleTransport {
   }
 
   async disconnect(): Promise<void> {
+    if (this.listenerDevice && this.disconnectListener) {
+      try {
+        this.listenerDevice.removeEventListener("gattserverdisconnected", this.disconnectListener);
+      } catch {
+        /* стабы тестов — не критично */
+      }
+    }
+    this.disconnectListener = null;
+    this.listenerDevice = null;
     const server = this.server;
     this.server = null;
     this.writeChar = null;

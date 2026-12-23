@@ -5,7 +5,8 @@
 Состав:
   • src/                 — весь исходный код приложения (app, components, lib);
   • public/              — статика сайта (иконки PWA, sw.js, robots, llms.txt);
-  • prisma/schema.prisma + db/custom.db — схема и локальная БД (API-маршрут);
+  • prisma/schema.prisma — схема ORM (локальная БД в репозиторий НЕ входит —
+    пустой db/custom.db из шаблона скаффолда исключён, аудит v1.0.69);
   • scripts/             — сборочные и проверочные скрипты проекта;
   • конфиги: package.json, bun.lock, next.config.ts, tsconfig.json,
     tailwind.config.ts, postcss.config.mjs, components.json, eslint.config.mjs;
@@ -104,7 +105,6 @@ def main() -> int:
         "README.md",
         "LICENSE",
         ".gitignore",
-        os.path.join("db", "custom.db"),
     ]
 
     if not os.path.isdir(os.path.join(ROOT, "src")):

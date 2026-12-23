@@ -31,9 +31,15 @@
  */
 declare(strict_types=1);
 error_reporting(E_ALL & ~E_DEPRECATED);
+ini_set('display_errors', '0'); /* - ошибки не в HTML-ответе — только в лог хостинга (аудит v1.0.69) - */
 
 session_name('mxw01upd');
-session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'lifetime' => 0]);
+/* - secure: cookie сессии не уходит по открытому HTTP (сайт живёт на HTTPS;
+   за reverse-proxy HTTPS распознаётся по X-Forwarded-Proto; находка аудита v1.0.69) - */
+$sec = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
+ini_set('session.use_strict_mode', '1');
+session_set_cookie_params(['httponly' => true, 'samesite' => 'Lax', 'lifetime' => 0, 'secure' => $sec]);
 session_start();
 
 define('ROOT', rtrim(str_replace('\\', '/', dirname(__DIR__)), '/')); /* - корень сайта: папка, в которой лежит update/ - */
@@ -63,7 +69,13 @@ define('CACHE_TTL', 60);
    имеют приоритет, но Git-кнопка работает и без ручной настройки - */
 define('DEFAULT_REPO', 'Sayikoro/https-mxw01.online');
 /* - версия самой панели (показывается внизу страницы, чтобы отличать старую панель от новой) - */
-define('PANEL_VERSION', '1.0.69');
+define('PANEL_VERSION', '1.0.70');
+/* - блокировка подбора пароля (как в админке /admin): 5 неудачных попыток →
+   15 минут тишины для этого IP; состояние — update/data/lock.php, ключ —
+   солёный хеш IP (аудит v1.0.69: в панели обновлений блокировки не было) - */
+define('MAX_FAILS', 5);
+define('LOCK_SECONDS', 900);
+define('SALTFILE', DATA . '/salt.php');
 
 /* ------------------------------ помощники ------------------------------ */
 
@@ -107,6 +119,75 @@ function flash_take(): ?array {
 }
 
 function redirect(string $to = './'): void { header('Location: ' . $to); exit; }
+
+/** Сообщение об ошибке без внутренних путей сервера (ROOT → «корень сайта/») */
+function safe_err(string $msg): string {
+    return str_replace(ROOT . '/', '', $msg);
+}
+
+/* ---------- блокировка подбора пароля (как в /admin, v1.0.70) ---------- */
+
+/** Солёный хеш IP: сырой IP нигде не сохраняется (соль — update/data/salt.php) */
+function ip_hash(): string {
+    return substr(hash_hmac('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? ''), salt()), 0, 10);
+}
+
+function salt(): string {
+    if (file_exists(SALTFILE)) {
+        $c = @include SALTFILE;
+        if (is_array($c) && isset($c['salt']) && is_string($c['salt']) && $c['salt'] !== '') return $c['salt'];
+    }
+    $s = bin2hex(random_bytes(16));
+    @file_put_contents(SALTFILE, "<?php\n/* - соль блокировки подбора пароля панели /update (автосоздано) - */\nreturn " . var_export(['salt' => $s], true) . ";\n", LOCK_EX);
+    if (function_exists('opcache_invalidate')) @opcache_invalidate(SALTFILE, true);
+    return $s;
+}
+
+function load_lock(): array {
+    $f = DATA . '/lock.php';
+    if (!file_exists($f)) return [];
+    $l = @include $f;
+    return is_array($l) ? $l : [];
+}
+
+function save_lock(array $l): void {
+    $f = DATA . '/lock.php';
+    @file_put_contents($f, "<?php return " . var_export($l, true) . ";\n", LOCK_EX);
+    if (function_exists('opcache_invalidate')) @opcache_invalidate($f, true);
+}
+
+/** Остаток блокировки в секундах (0 — не заблокирован); чистит протухшее ПОЛНОСТЬЮ */
+function lock_wait(): int {
+    $k = ip_hash();
+    $l = load_lock();
+    $now = time();
+    foreach ($l as $kk => $v) {
+        $u = (int)($v['u'] ?? 0);
+        $a = (int)($v['a'] ?? $u);
+        if ($u > 0 && $now >= $u + LOCK_SECONDS) unset($l[$kk]);
+        elseif ($u === 0 && $a + 86400 < $now) unset($l[$kk]);
+    }
+    $u = (int)($l[$k]['u'] ?? 0);
+    if ($u > 0 && $now < $u + LOCK_SECONDS) { save_lock($l); return $u + LOCK_SECONDS - $now; }
+    save_lock($l);
+    return 0;
+}
+
+function lock_fail(): void {
+    $k = ip_hash();
+    $l = load_lock();
+    $f = (int)($l[$k]['f'] ?? 0) + 1;
+    if ($f >= MAX_FAILS) { $l[$k] = ['f' => 0, 'u' => time(), 'a' => time()]; }
+    else { $l[$k] = ['f' => $f, 'u' => 0, 'a' => time()]; }
+    save_lock($l);
+}
+
+function lock_clear(): void {
+    $k = ip_hash();
+    $l = load_lock();
+    unset($l[$k]);
+    save_lock($l);
+}
 
 /** Версия установленного сайта из version.json в корне (пусто — не найден) */
 function current_version(): string {
@@ -648,6 +729,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && empty($_POST) && empty($_FILES)) {
 if (isset($_GET['api']) && $_GET['api'] === 'release') {
     header('Content-Type: application/json; charset=utf-8');
     header('Cache-Control: no-store');
+    header('X-Content-Type-Options: nosniff');
     if (!is_authed()) {
         http_response_code(403);
         echo json_encode(['error' => 'требуется вход в панель']);
@@ -690,6 +772,7 @@ if (isset($_GET['api']) && $_GET['api'] === 'backup') {
     if (!is_authed()) {
         http_response_code(403);
         header('Content-Type: application/json; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
         echo json_encode(['error' => 'требуется вход в панель']);
         exit;
     }
@@ -697,6 +780,7 @@ if (isset($_GET['api']) && $_GET['api'] === 'backup') {
     if (!preg_match('/^backup-[A-Za-z0-9.\-]+\.zip$/', $name) || !file_exists(BACKUPS . '/' . $name)) {
         http_response_code(404);
         header('Content-Type: application/json; charset=utf-8');
+        header('X-Content-Type-Options: nosniff');
         echo json_encode(['error' => 'резервная копия не найдена']);
         exit;
     }
@@ -731,6 +815,12 @@ if (!$cfgExists && $hasZip && ($_POST['action'] ?? '') === 'setup') {
 }
 
 if ($cfgExists && ($_POST['action'] ?? '') === 'login') {
+    /* - блокировка подбора: 5 неудачных попыток с одного IP → 15 минут (v1.0.70) - */
+    $wait = lock_wait();
+    if ($wait > 0) {
+        flash('err', 'Слишком много неудачных попыток — подождите ' . ceil($wait / 60) . ' мин');
+        redirect('./');
+    }
     $cfg = @include CONFIG;
     if (!is_array($cfg) || empty($cfg['hash'])) {
         /* - битый конфиг: разрешаем пересоздать пароль - */
@@ -740,9 +830,12 @@ if ($cfgExists && ($_POST['action'] ?? '') === 'login') {
         session_regenerate_id(true);
         $_SESSION['mxw01_upd_auth'] = true;
         unset($_SESSION['fails']);
+        lock_clear();
         redirect('./');
     } else {
-        sleep(1); /* - замедляем перебор пароля - */
+        /* - замедляем перебор пароля; в тестах отключается MXW01_UPDATE_DELAY=0 - */
+        if (getenv('MXW01_UPDATE_DELAY') !== '0') sleep(1);
+        lock_fail();
         $_SESSION['fails'] = (int)($_SESSION['fails'] ?? 0) + 1;
         flash('err', 'Неверный пароль (неудачных попыток: ' . $_SESSION['fails'] . ')');
     }
@@ -940,7 +1033,7 @@ if (is_authed() && $hasZip) {
             }
         }
     } catch (Throwable $ex) {
-        flash('err', $ex->getMessage());
+        flash('err', safe_err($ex->getMessage()));
         redirect('./');
     }
 }

@@ -244,7 +244,15 @@ export function PrinterProvider({
     return clientRef.current;
   }, []);
 
+  /* - переводчик в ref: слушатели вешаются на клиент ОДИН раз
+     (аудит v1.0.69: attach при каждом connect копил дубли слушателей
+     на singleton-клиенте), а перевод берётся актуальный на момент события - */
+  const tRef = useRef(t);
+  tRef.current = t;
+  const attachedRef = useRef<Set<ThermalPrinterClient>>(new Set());
   const attachListeners = useCallback((client: ThermalPrinterClient) => {
+    if (attachedRef.current.has(client)) return;
+    attachedRef.current.add(client);
     client.on("connected", (event) => {
       setDeviceName(event.device?.name ?? "MXW01");
     });
@@ -258,9 +266,9 @@ export function PrinterProvider({
       setPrinterState(event.state);
     });
     client.on("error", (event) => {
-      setLastError(event.error?.message ?? t("pc.unknownError"));
+      setLastError(event.error?.message ?? tRef.current("pc.unknownError"));
     });
-  }, [t]);
+  }, []);
 
   const connect = useCallback(async () => {
     if (status === "connecting" || status === "connected") return;

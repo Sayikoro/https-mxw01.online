@@ -46,7 +46,7 @@ rm -rf "$DIR" "$JAR"
 mkdir -p "$SITE/admin" "$SITE/update/data"
 # «старая» админка: маркер + заниженная версия (имитируем прошлый релиз)
 sed -e "s|^<?php\$|<?php\n/* TEST-OLD-ADMIN */|" \
-    -e "s|define('ADMIN_VERSION', '1.0.69')|define('ADMIN_VERSION', '1.0.0')|" \
+    -e "s|define('ADMIN_VERSION', '1.0.70')|define('ADMIN_VERSION', '1.0.0')|" \
     scripts/php-admin/index.php > "$SITE/admin/index.php"
 cp scripts/php-admin/hit.php "$SITE/admin/hit.php"
 cp scripts/php-update/index.php "$SITE/update/index.php"
@@ -54,7 +54,7 @@ OLD_HASH=$(sha256sum "$SITE/admin/index.php" | cut -d' ' -f1)
 printf '<html><body>OLD SITE 1.0.0</body></html>' > "$SITE/index.html"
 printf '{"app":"mxw01-print","version":"1.0.0"}' > "$SITE/version.json"
 # «новая» админка для кита: та же, но версия 9.9.9-test
-sed "s|define('ADMIN_VERSION', '1.0.69')|define('ADMIN_VERSION', '9.9.9-test')|" \
+sed "s|define('ADMIN_VERSION', '1.0.70')|define('ADMIN_VERSION', '9.9.9-test')|" \
     scripts/php-admin/index.php > "$DIR/admin-new.php"
 
 # «кит» релиза 9.9.9-test: сайт + version.json + манифест канала + новая админка + новая панель

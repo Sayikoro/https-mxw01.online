@@ -208,6 +208,8 @@ export function HprtPrinterProvider({
   const [chunkSize, setChunkSizeState] = useState(HPRT_CHUNK_DEFAULT);
   const [chunkDelayMs, setChunkDelayMsState] = useState(HPRT_DELAY_DEFAULT);
   const printingRef = useRef(false);
+  /** Время последнего обновления прогресса (троттлинг 4 Гц, v1.0.69 — как в cat) */
+  const lastProgressRef = useRef(0);
 
   /* --- v1.0.68: критические параметры HPRT — из админки (авторитетные
    * значения сервера; сеттеров нет, localStorage этих параметров больше
@@ -432,11 +434,18 @@ export function HprtPrinterProvider({
       setStatus("printing");
       printingRef.current = true;
       setProgress(0);
+      lastProgressRef.current = 0;
       try {
         await tr.send(bytes, {
           chunkSize,
           chunkDelayMs,
+          // v1.0.69: троттлинг прогресса 4 Гц (как в cat-контексте с v1.0.66):
+          // без него каждый BLE-чанк (их тысячи на длинном растре) рендерил
+          // всё дерево и душил BLE-конвейер — печать шла рывками
           onProgress: (p) => {
+            const now = Date.now();
+            if (p < 1 && now - lastProgressRef.current < 250) return;
+            lastProgressRef.current = now;
             setProgress(p);
             opts?.onProgress?.(p);
           },

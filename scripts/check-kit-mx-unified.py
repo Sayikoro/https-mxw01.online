@@ -38,7 +38,7 @@ UPDATE_MARKS = {
     "фолбэк 302-редирект в админке": "gh_latest_via_redirect",
     "в браузере манифеста (версия = релизу)": "update_manifest",
     "поголовная проверка Zip Slip в панели /update": "Zip Slip",
-    "stale-кеш проверки в панели /update": "github-release-cache.json",
+    "stale-кеш проверки в панели /update": "github-release-cache.php",
     "скачивание резервных копий в панели /update": "api=backup",
 }
 # Маркеры удалённого кода (не должны встречаться)
@@ -54,8 +54,20 @@ OLD_MARKS = {
 }
 # Панели PHP (проверка версии; ключ — путь внутри кита)
 PHP_MARKS = {
-    "admin/index.php": "1.0.69",
-    "update/index.php": "1.0.69",
+    "admin/index.php": "1.0.70",
+    "update/index.php": "1.0.70",
+}
+# Аудит v1.0.69 (правки безопасности; маркеры — PHP-исходники, они не минифицируются)
+AUDIT_MARKS = {
+    "админка: secure-cookie по X-Forwarded-Proto": "'secure' => $sec",
+    "админка: display_errors выключен": "ini_set('display_errors', '0')",
+    "админка: safe_err (пути не светятся в flash)": "function safe_err(string $msg)",
+    "админка: чистка протухших записей lock.php": "$a + 86400 < $now",
+    "админка: энергия MX до 65535 (форма)": 'max="65535"',
+    "/update: блокировка подбора пароля": "function lock_fail(): void",
+    "/update: secure-cookie по X-Forwarded-Proto": "'secure' => $sec",
+    "/update: замедление перебора отключается в тестах": "MXW01_UPDATE_DELAY",
+    "hit.php: кап 400 vid/мин в rate-limit": "count($rl['c']) >= 400",
 }
 
 
@@ -82,6 +94,10 @@ def main() -> int:
     for label, mark in UPDATE_MARKS.items():
         ok = mark in blob
         print(f"  [{'OK' if ok else 'FAIL'}] КАНАЛ ОБНОВЛЕНИЯ: {label}")
+        fails += 0 if ok else 1
+    for label, mark in AUDIT_MARKS.items():
+        ok = mark in blob
+        print(f"  [{'OK' if ok else 'FAIL'}] АУДИТ v1.0.69: {label}")
         fails += 0 if ok else 1
     # Манифест обновления обязан существовать как ФАЙЛ кита
     has_manifest = "update-manifest.json" in names

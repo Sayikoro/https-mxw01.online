@@ -193,6 +193,8 @@ export function UsbPrinterProvider({
   // Активная печать: защита от двойного запуска — второй сеанс не сможет
   // занять интерфейс (claimInterface: EBUSY) и напугает пользователя ошибкой
   const printingRef = useRef(false);
+  /** Время последнего обновления прогресса (троттлинг 4 Гц, v1.0.69 — как в cat) */
+  const lastProgressRef = useRef(0);
 
   /* --- v1.0.68: критические параметры POS-USB — из админки (авторитетные
    * значения сервера; сеттеров нет, localStorage этих параметров больше
@@ -581,10 +583,16 @@ export function UsbPrinterProvider({
       setPrinting(true);
       printingRef.current = true;
       setProgress(0);
+      lastProgressRef.current = 0;
       const session = new WebUsbPosPrinter();
       try {
         await session.open(dev);
         await session.send(bytes, (p) => {
+          // v1.0.69: троттлинг прогресса 4 Гц (как в cat-контексте с v1.0.66) —
+          // каждый bulk-чанк раньше рендерил всё дерево приложения
+          const now = Date.now();
+          if (p < 1 && now - lastProgressRef.current < 250) return;
+          lastProgressRef.current = now;
           setProgress(p);
           opts?.onProgress?.(p);
         });

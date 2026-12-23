@@ -52,3 +52,11 @@ prompt
 server.log
 # Skills directory
 /skills/
+
+# рабочие артефакты сессий (аудит v1.0.69: в git-репо не попадают —
+# source-архив собирается по манифесту, но локальный git init не должен
+# ни за что зацепить сборки, киты и тестовые стенды)
+/work/
+/download/
+/tool-results/
+/db/
